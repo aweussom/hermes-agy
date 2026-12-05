@@ -1,0 +1,512 @@
+"""OpenAI-shaped client facade for Hermes over one persistent `agy acp`.
+
+Hermes calls `chat.completions.create(model, messages, tools, ...)` and
+runs any returned tool calls itself, then calls again with the whole
+history plus `role: "tool"` results. Instead of re-sending that history to
+agy every step, this keeps each Hermes conversation in its own agy session:
+
+- agy calls a Hermes tool over MCP (bridge.py); the call is HELD open and
+  returned to Hermes as a tool call. When Hermes comes back with the result,
+  the held call is answered and agy's turn simply continues.
+- A request whose messages extend what this agy session has already seen
+  sends only the new user message.
+- Anything else (a new chat, compressed or edited history, a retry after
+  an error) cancels the old session and opens a new one with the history
+  flattened once.
+
+Conversations are keyed by Hermes' session id (passed in by the profile's
+build_api_kwargs_extras as `_hagy_session_id`), else by a hash of the first
+messages (auxiliary calls).
+"""
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import logging
+import os
+import queue
+import threading
+import time
+from collections import OrderedDict
+from types import SimpleNamespace
+from typing import Any
+
+try:
+    from .runtime import TOOL_PREFIX, AgyError, AgyRuntime, HeldCall, SessionChannel
+except ImportError:          # flat source tree (tests, _bench)
+    from runtime import TOOL_PREFIX, AgyError, AgyRuntime, HeldCall, SessionChannel
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TIMEOUT_S = 900.0
+QUIET_S = 0.8                # wait this long after the last parallel tool call
+MAX_CONVERSATIONS = 24
+PLACEHOLDER_MODELS = {"", "agy", "agy-acp", "default"}
+DROPPED_CALL_TEXT = ("hermes-agy: Hermes did not run this call (it drops duplicate calls and "
+                     "calls over its limits). Do not retry it unchanged.")
+
+
+# -- message helpers --
+
+def _text_of(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") in ("text", "input_text", "output_text"):
+                    parts.append(p.get("text") or "")
+                elif p.get("type") in ("image_url", "input_image", "image"):
+                    parts.append("[image]")
+            elif isinstance(p, str):
+                parts.append(p)
+        return "\n".join(parts)
+    return str(content)
+
+
+def _images_of(content: Any) -> list[tuple[str, str]]:
+    """data: URI images in an OpenAI content list -> [(mime, base64)]."""
+    out = []
+    if isinstance(content, list):
+        for p in content:
+            if not isinstance(p, dict) or p.get("type") not in ("image_url", "input_image"):
+                continue
+            url = p.get("image_url")
+            url = url.get("url") if isinstance(url, dict) else url
+            if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+                head, data = url.split(";base64,", 1)
+                out.append((head[5:] or "image/png", data))
+    return out
+
+
+def _calls_of(msg: dict) -> list[dict]:
+    return [tc for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)]
+
+
+def _call_id(tc: Any) -> str:
+    if isinstance(tc, dict):
+        return str(tc.get("id") or tc.get("call_id") or "")
+    return str(getattr(tc, "id", None) or getattr(tc, "call_id", None) or "")
+
+
+def normalize(messages: list[dict]) -> list[tuple]:
+    """The parts of the history that must match for a session to continue.
+    Assistant text is ignored (Hermes may tidy it); its tool-call ids count."""
+    out = []
+    for m in messages:
+        role = m.get("role")
+        if role in ("system", "developer"):
+            out.append(("system", _text_of(m.get("content")).strip()))
+        elif role == "user":
+            content = m.get("content")
+            out.append(("user", _text_of(content).strip(),
+                        tuple(hashlib.sha1(d.encode()).hexdigest()[:12] for _, d in _images_of(content))))
+        elif role == "assistant":
+            out.append(("assistant", tuple(_call_id(tc) for tc in (m.get("tool_calls") or []))))
+        elif role == "tool":
+            out.append(("tool", str(m.get("tool_call_id") or ""), _text_of(m.get("content")).strip()))
+    return out
+
+
+def _is_prefix(seen: list[tuple], norm: list[tuple]) -> bool:
+    return len(norm) >= len(seen) and norm[:len(seen)] == seen
+
+
+def _image_blocks(images: list[tuple[str, str]]) -> list[dict]:
+    return [{"type": "image", "mimeType": mime, "data": data} for mime, data in images]
+
+
+def flatten(messages: list[dict]) -> list[dict]:
+    """A whole Hermes history as the first prompt of a new agy session."""
+    system = [_text_of(m.get("content")).strip() for m in messages
+              if m.get("role") in ("system", "developer")]
+    rest = [m for m in messages if m.get("role") not in ("system", "developer")]
+    tail = len(rest)
+    while tail > 0 and rest[tail - 1].get("role") == "user":
+        tail -= 1
+    history, current = rest[:tail], rest[tail:]
+    sections = []
+    if system:
+        sections.append("# Hermes' instructions (your system prompt)\n\n" + "\n\n".join(system))
+    if history:
+        lines = []
+        for m in history:
+            role = m.get("role")
+            if role == "user":
+                lines.append(f"User: {_text_of(m.get('content'))}")
+            elif role == "assistant":
+                text = _text_of(m.get("content")).strip()
+                if text:
+                    lines.append(f"Assistant: {text}")
+                for tc in _calls_of(m):
+                    fn = tc.get("function") or {}
+                    lines.append(f"Assistant called tool {fn.get('name')} "
+                                 f"(id {tc.get('id')}) with {fn.get('arguments') or '{}'}")
+            elif role == "tool":
+                lines.append(f"Tool result (id {m.get('tool_call_id')}): {_text_of(m.get('content'))}")
+        sections.append("# Conversation so far (earlier tool calls already ran; their results "
+                        "are above)\n\n" + "\n\n".join(lines))
+    images: list[tuple[str, str]] = []
+    if current:
+        texts = []
+        for m in current:
+            texts.append(_text_of(m.get("content")))
+            images.extend(_images_of(m.get("content")))
+        sections.append("# Current user message\n\n" + "\n\n".join(texts))
+    else:
+        sections.append("# Continue\n\nContinue the task from the last tool results above.")
+    return _image_blocks(images) + [{"type": "text", "text": "\n\n".join(sections)}]
+
+
+def user_blocks(messages: list[dict]) -> list[dict]:
+    images: list[tuple[str, str]] = []
+    texts = []
+    for m in messages:
+        texts.append(_text_of(m.get("content")))
+        images.extend(_images_of(m.get("content")))
+    return _image_blocks(images) + [{"type": "text", "text": "\n\n".join(texts)}]
+
+
+def mcp_specs(tools: list[dict] | None) -> dict[str, dict]:
+    """OpenAI function tools -> MCP tool specs, by name."""
+    out = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        schema = fn.get("parameters") or {"type": "object", "properties": {}}
+        out[fn["name"]] = {"name": fn["name"], "description": fn.get("description") or "",
+                           "inputSchema": schema}
+    return out
+
+
+# -- response objects --
+
+class _Awaitable(SimpleNamespace):
+    """Hermes may `await` create() on its async path (HERMES_SKIP_ASYNC_WRAP)."""
+
+    def __await__(self):
+        if False:
+            yield
+        return self
+
+
+class _Chunks(list):
+    def __await__(self):
+        if False:
+            yield
+        return self
+
+
+def _tool_call(call_id: str, name: str, arguments: str) -> Any:
+    try:
+        from agent.acp_openai_bridge import build_openai_tool_call
+        return build_openai_tool_call(call_id=call_id, name=name, arguments=arguments)
+    except Exception:
+        return SimpleNamespace(id=call_id, call_id=call_id, response_item_id=None, type="function",
+                               function=SimpleNamespace(name=name, arguments=arguments))
+
+
+def _completion(model: str, text: str, reasoning: str, tool_calls: list, usage: dict | None) -> _Awaitable:
+    u = usage or {}
+    prompt = int(u.get("inputTokens") or 0)
+    out = int(u.get("outputTokens") or 0) + int(u.get("thoughtTokens") or 0)
+    message = SimpleNamespace(role="assistant", content=text, tool_calls=tool_calls or None,
+                              reasoning=reasoning or None, reasoning_content=reasoning or None,
+                              reasoning_details=None)
+    return _Awaitable(
+        id="hagy-" + os.urandom(6).hex(), object="chat.completion", created=int(time.time()),
+        choices=[SimpleNamespace(index=0, message=message,
+                                 finish_reason="tool_calls" if tool_calls else "stop")],
+        usage=SimpleNamespace(prompt_tokens=prompt, completion_tokens=out, total_tokens=prompt + out,
+                              prompt_tokens_details=SimpleNamespace(
+                                  cached_tokens=int(u.get("cachedReadTokens") or 0))),
+        model=model)
+
+
+def _to_chunks(completion: _Awaitable) -> _Chunks:
+    choice = completion.choices[0]
+    msg = choice.message
+    deltas = None
+    if msg.tool_calls:
+        deltas = [SimpleNamespace(index=i, id=tc.id, type="function",
+                                  function=SimpleNamespace(name=tc.function.name,
+                                                           arguments=tc.function.arguments))
+                  for i, tc in enumerate(msg.tool_calls)]
+    delta = SimpleNamespace(role="assistant", content=msg.content or None, tool_calls=deltas,
+                            reasoning_content=msg.reasoning_content, reasoning=msg.reasoning)
+    return _Chunks([
+        SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=choice.finish_reason)],
+                        model=completion.model, usage=None),
+        SimpleNamespace(choices=[], model=completion.model, usage=completion.usage),
+    ])
+
+
+# -- conversations --
+
+class Conversation:
+    def __init__(self, chan: SessionChannel):
+        self.chan = chan
+        self.seen: list[tuple] = []
+        self.held: list[HeldCall] = []
+        self.lock = threading.Lock()
+
+
+class Engine:
+    """Process-wide: one agy runtime, many Hermes conversations."""
+
+    def __init__(self, auth: str, runtime_factory=AgyRuntime, runtime_kwargs: dict | None = None):
+        self.auth = auth
+        self.runtime_factory = runtime_factory
+        self.runtime_kwargs = dict(runtime_kwargs or {})
+        self.runtime: AgyRuntime | None = None
+        self.known_tools: set[str] = set()
+        self.convs: OrderedDict[str, Conversation] = OrderedDict()
+        self.lock = threading.RLock()
+
+    # runtime
+
+    def _runtime_for(self, specs: dict[str, dict]) -> AgyRuntime:
+        names = set(specs)
+        with self.lock:
+            rt = self.runtime
+            missing = names - set(rt.eager) if rt else names
+            if rt and not rt.closed and not missing:
+                return rt
+            busy = rt and not rt.closed and any(c.held or c.chan.turn_active for c in self.convs.values())
+            if rt and not rt.closed and busy:
+                logger.warning("hermes-agy: tools %s are new to agy but a turn is in flight; "
+                               "they stay unavailable until agy restarts", sorted(missing))
+                return rt
+            if rt:
+                logger.info("hermes-agy: restarting agy (%s)",
+                            "new tools: " + ", ".join(sorted(missing)) if not rt.closed else "it exited")
+                self._drop_all()
+                rt.close()
+            self.known_tools |= names
+            self.runtime = self.runtime_factory(auth=self.auth, eager_tools=sorted(self.known_tools),
+                                                initial_tools=specs, **self.runtime_kwargs)
+            return self.runtime
+
+    def _drop_all(self) -> None:
+        for conv in self.convs.values():
+            for call in conv.held:
+                call.answer("hermes-agy: agy restarted", is_error=True)
+        self.convs.clear()
+
+    def _drop(self, rt: AgyRuntime, key: str, conv: Conversation) -> None:
+        for call in conv.held:
+            call.answer("hermes-agy: conversation abandoned", is_error=True)
+            rt.release(call)
+        conv.held = []
+        rt.cancel(conv.chan)
+        rt.close_session(conv.chan.sid)
+        with self.lock:
+            if self.convs.get(key) is conv:
+                del self.convs[key]
+
+    def _new_conv(self, rt: AgyRuntime, key: str) -> Conversation:
+        conv = Conversation(rt.open_session())
+        with self.lock:
+            self.convs[key] = conv
+            self.convs.move_to_end(key)
+            while len(self.convs) > MAX_CONVERSATIONS:
+                old_key, old = next(iter(self.convs.items()))
+                if old.held or old.chan.turn_active:
+                    break
+                del self.convs[old_key]
+                rt.close_session(old.chan.sid)
+        return conv
+
+    # the request
+
+    def complete(self, *, key: str, messages: list[dict], tools: list[dict] | None,
+                 model: str | None, effort: str | None, timeout: float) -> _Awaitable:
+        specs = mcp_specs(tools)
+        rt = self._runtime_for(specs)
+        rt.offer(specs)
+        norm = normalize(messages)
+        with self.lock:
+            conv = self.convs.get(key)
+            if conv is not None:
+                self.convs.move_to_end(key)
+        want_model = None if (model or "") in PLACEHOLDER_MODELS else model
+
+        if conv is not None:
+            conv.lock.acquire()
+            rest_raw = messages[len(conv.seen):] if _is_prefix(conv.seen, norm) else None
+            if conv.held and rest_raw is not None and rest_raw and all(
+                    m.get("role") in ("tool", "user") for m in rest_raw) and any(
+                    m.get("role") == "tool" for m in rest_raw):
+                self._resolve_held(rt, conv, rest_raw)
+                conv.seen = norm
+                return self._finish(rt, conv, model or rt.default_model or "agy", timeout,
+                                    norm, lock_held=True)
+            if (not conv.held and not conv.chan.turn_active and rest_raw
+                    and all(m.get("role") == "user" for m in rest_raw)):
+                try:
+                    rt.select(conv.chan, want_model, effort)
+                    rt.prompt(conv.chan, user_blocks(rest_raw))
+                except Exception:
+                    conv.lock.release()
+                    raise
+                return self._finish(rt, conv, model or rt.default_model or "agy", timeout,
+                                    norm, lock_held=True)
+            conv.lock.release()
+            logger.info("hermes-agy: history diverged for %s; new agy session", key)
+            self._drop(rt, key, conv)
+
+        conv = self._new_conv(rt, key)
+        conv.lock.acquire()
+        try:
+            rt.select(conv.chan, want_model, effort)
+            rt.prompt(conv.chan, flatten(messages))
+        except Exception:
+            conv.lock.release()
+            self._drop(rt, key, conv)
+            raise
+        return self._finish(rt, conv, model or rt.default_model or "agy", timeout, norm,
+                            lock_held=True)
+
+    def _resolve_held(self, rt: AgyRuntime, conv: Conversation, rest_raw: list[dict]) -> None:
+        results = {str(m.get("tool_call_id")): _text_of(m.get("content"))
+                   for m in rest_raw if m.get("role") == "tool"}
+        steer = [_text_of(m.get("content")) for m in rest_raw if m.get("role") == "user"]
+        for i, call in enumerate(conv.held):
+            if call.call_id in results:
+                text = results[call.call_id]
+                if steer and i == len(conv.held) - 1:
+                    text += "\n\n[The user added, while the tool ran:]\n" + "\n\n".join(steer)
+                call.answer(text)
+            else:
+                call.answer(DROPPED_CALL_TEXT, is_error=True)
+            rt.release(call)
+        conv.held = []
+
+    def _finish(self, rt, conv, model, timeout, norm, lock_held) -> _Awaitable:
+        try:
+            text, reasoning, calls, usage = self._consume(rt, conv, timeout)
+            tool_calls = [_tool_call(c.call_id, c.name, json.dumps(c.arguments, ensure_ascii=False))
+                          for c in calls]
+            conv.held = calls
+            conv.seen = norm + [("assistant", tuple(c.call_id for c in calls))]
+            return _completion(model, text, reasoning, tool_calls, usage)
+        finally:
+            if lock_held:
+                conv.lock.release()
+
+    def _consume(self, rt: AgyRuntime, conv: Conversation, timeout: float):
+        q = conv.chan.q
+        text, reasoning, calls = [], [], []
+        announced, failed = set(), set()
+        deadline = time.monotonic() + timeout
+        last_call = 0.0
+        while True:
+            now = time.monotonic()
+            if calls and len(calls) >= len(announced - failed) and now - last_call >= QUIET_S:
+                return "".join(text), "".join(reasoning), calls, None
+            if now >= deadline:
+                rt.cancel(conv.chan)
+                raise AgyError(f"agy produced no answer within {timeout:.0f}s")
+            wait = min(deadline - now, QUIET_S if calls else 1.0)
+            try:
+                kind, payload = q.get(timeout=max(wait, 0.05))
+            except queue.Empty:
+                continue
+            if kind == "call":
+                calls.append(payload)
+                last_call = time.monotonic()
+            elif kind == "update":
+                upd = payload.get("update") or {}
+                su = upd.get("sessionUpdate")
+                content = upd.get("content") or {}
+                if su == "agent_message_chunk" and content.get("type") == "text":
+                    text.append(content.get("text") or "")
+                elif su == "agent_thought_chunk" and content.get("type") == "text":
+                    reasoning.append(content.get("text") or "")
+                elif su == "tool_call" and (upd.get("name") or "").startswith(TOOL_PREFIX):
+                    announced.add(upd.get("toolCallId"))
+                elif su == "tool_call_update" and upd.get("status") == "failed":
+                    failed.add(upd.get("toolCallId"))
+            elif kind == "end":
+                for call in calls:          # cannot happen while agy waits on them
+                    call.answer("hermes-agy: turn ended", is_error=True)
+                    rt.release(call)
+                if "error" in payload:
+                    err = payload["error"]
+                    raise AgyError(f"agy: {err.get('message', err) if isinstance(err, dict) else err}")
+                result = payload.get("result") or {}
+                return "".join(text), "".join(reasoning), [], result.get("usage") or {}
+
+    def close(self) -> None:
+        with self.lock:
+            if self.runtime:
+                self._drop_all()
+                self.runtime.close()
+                self.runtime = None
+
+
+_engines: dict[str, Engine] = {}
+_engines_lock = threading.Lock()
+
+
+def get_engine(auth: str | None = None) -> Engine:
+    auth = auth or os.environ.get("HERMES_AGY_AUTH", "oauth")
+    with _engines_lock:
+        eng = _engines.get(auth)
+        if eng is None:
+            kwargs = {}
+            if os.environ.get("HERMES_AGY_WIRE_LOG"):
+                kwargs["wire_log"] = os.environ["HERMES_AGY_WIRE_LOG"]
+            eng = _engines[auth] = Engine(auth, runtime_kwargs=kwargs)
+        return eng
+
+
+@atexit.register
+def _close_engines() -> None:
+    for eng in list(_engines.values()):
+        try:
+            eng.close()
+        except Exception:
+            pass
+
+
+def conversation_key(messages: list[dict], session_id: str | None) -> str:
+    if session_id:
+        return "hermes:" + session_id
+    head = json.dumps(normalize(messages)[:2], ensure_ascii=False, default=str)
+    return "anon:" + hashlib.sha1(head.encode("utf-8")).hexdigest()[:16]
+
+
+class HermesAgyClient:
+    """What the profile's create_client returns."""
+
+    HERMES_SKIP_TRANSPORT_WRAP = True
+    HERMES_SKIP_ASYNC_WRAP = True
+
+    def __init__(self, *, api_key: str | None = None, base_url: str | None = None,
+                 engine: Engine | None = None, **_: Any):
+        self.api_key = api_key or "agy-acp"
+        self.base_url = base_url or "agy-acp://local"
+        self._engine = engine
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+        self.is_closed = False
+
+    def close(self) -> None:
+        self.is_closed = True      # the engine and agy outlive any one client
+
+    def _create(self, *, model: str | None = None, messages: list[dict] | None = None,
+                tools: list[dict] | None = None, stream: bool = False, timeout: Any = None,
+                reasoning_effort: str | None = None, **extra: Any) -> Any:
+        messages = list(messages or [])
+        engine = self._engine or get_engine()
+        t = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else DEFAULT_TIMEOUT_S
+        completion = engine.complete(
+            key=conversation_key(messages, extra.get("_hagy_session_id")),
+            messages=messages, tools=tools, model=model,
+            effort=extra.get("_hagy_effort") or reasoning_effort, timeout=t)
+        return _to_chunks(completion) if stream else completion

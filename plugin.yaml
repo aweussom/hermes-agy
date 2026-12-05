@@ -1,0 +1,14 @@
+name: agy-acp
+manifest_version: 2
+version: 0.1.0
+kind: model-provider
+description: "Run Hermes on Google Antigravity (agy acp) as one persistent process: Hermes' tools over MCP, each conversation one agy session, only new input sent."
+author: "Tommy Leonhardsen"
+platforms:
+  - windows
+  - linux
+  - macos
+requires_hermes: ">=0.21.0"
+external_dependencies:
+  - command: agy
+capabilities: []
