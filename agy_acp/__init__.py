@@ -10,6 +10,8 @@ $HERMES_HOME/plugins/model-providers/agy-acp/
 """
 from __future__ import annotations
 
+import os
+from datetime import datetime, timezone
 from typing import Any
 
 from providers import register_provider
@@ -29,6 +31,25 @@ class AgyACPProfile(ProviderProfile):
         except ImportError:
             from client import HermesAgyClient
         return HermesAgyClient(**client_kwargs)
+
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
+        """Hermes /usage: the Google plan's quota windows from `agy usage --json`."""
+        if os.environ.get("HERMES_AGY_AUTH", "oauth") != "oauth":
+            return None             # api-key billing has no plan windows
+        try:
+            from .usage import fetch_usage
+        except ImportError:
+            from usage import fetch_usage
+        windows = fetch_usage()
+        if not windows:
+            return None
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        return AccountUsageSnapshot(
+            provider=self.name, source="agy_usage", fetched_at=datetime.now(timezone.utc),
+            windows=tuple(AccountUsageWindow(label=f"{group} {window}", used_percent=100 - left,
+                                             reset_at=reset, detail=f"{left}% left", scope="model")
+                          for group, window, left, reset in windows),
+            raw={"windows": [(g, w, l, r.isoformat() if r else None) for g, w, l, r in windows]})
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...] | None:
         return EFFORTS

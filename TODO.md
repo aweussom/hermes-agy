@@ -8,8 +8,6 @@
       totals are right.
 - [ ] Model list: `fetch_models`/`discover_models` from a live
       session/new instead of the static FALLBACK_MODELS.
-- [ ] `/usage` in Hermes: `fetch_account_usage` from `agy usage --json`
-      (agentry's parser; never `agy -p /usage`, which is a model turn).
 - [ ] Does a tool the server stops listing disappear for the model? Not
       probed. Calls to a tool the current request did not offer are
       refused before they reach Hermes (2026-12-06), so this is about the
@@ -40,3 +38,6 @@
       external-process provider only when the profile sets
       `supports_streaming=True` (`agent/turn_api_call.py` `_should_stream`).
       Real Hermes: stream callback got the deltas.
+- [x] `/usage` (2026-12-06): `fetch_account_usage` from `agy usage --json`
+      (oauth only), windows scoped per model family. Checked through
+      Hermes' `get_provider_profile("agy-acp")`.
