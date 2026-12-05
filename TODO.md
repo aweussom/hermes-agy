@@ -13,10 +13,6 @@
 - [ ] Images out: agy's `generate_image` is not offered (the lean agent
       has `tools: []`). Hermes has its own image tools; nothing to do
       unless those prove worse.
-- [ ] Hermes auxiliary calls: titles checked (below). Not yet seen:
-      compression in a long session (one big flattened prompt; how close
-      to the 30 s aux default timeout does it get?). Aux sessions stay in
-      agy until the LRU (24) drops them.
 - [ ] Linux/macOS run (paths, `python -I`, process shutdown).
 
 ## Done
@@ -32,7 +28,10 @@
       (`hermes-agy-acp-<pid>-<n>.log`, day-old ones removed) and a file
       lock in the gemini dir spans writing mcp_config.json until agy has
       listed the tools, so one process' agy cannot read another's bridge
-      port and token.
+      port and token. Compression (`_bench/hermes_compress_run.py`, task
+      "compression", whose timeout is 120 s or more): 42k chars = 12.6k
+      tokens in 8 s, and the summary kept a fact buried mid-history. Aux
+      sessions stay in agy until the conversation LRU (24) drops them.
 - [x] Prototype (2026-12-05/06): runtime, MCP bridge + shim, hook,
       conversation engine, profile; 18 offline tests against a fake agy;
       live runs against agy (oauth, gemini-4-neon low) with a minimal loop
