@@ -2,9 +2,6 @@
 
 ## Open
 
-- [ ] Stream text as it arrives. `create(stream=True)` currently returns
-      the finished completion as two chunks (like Hermes' own ACPClient);
-      Hermes shows nothing until the step ends.
 - [ ] Per-step usage. agy reports usage only when its turn ends, so the
       completions that hand back tool calls report 0 tokens and the final
       one reports the whole turn. Hermes' per-step accounting is off;
@@ -38,3 +35,9 @@
       call held and answered) and with real Hermes AIAgent
       (`_bench/hermes_agent_run.py`: file and terminal tools, follow-up
       in the same session).
+- [x] Streaming (2026-12-06): `create(stream=True)` returns a TurnStream
+      yielding text and reasoning deltas as agy sends them, then the tool
+      calls and usage; sync and async iteration. Hermes streams from an
+      external-process provider only when the profile sets
+      `supports_streaming=True` (`agent/turn_api_call.py` `_should_stream`).
+      Real Hermes: stream callback got the deltas.

@@ -13,6 +13,7 @@ What it does differently from a "prompt the CLI each step" provider:
   call. Hermes runs the tool (with its own approvals), and the next request
   carries the result, which answers the held call: agy's turn continues
   where it was. The history is never re-sent.
+- **Text streams** to Hermes as agy produces it.
 - **Each Hermes conversation is one agy session.** A follow-up message is
   sent alone; agy's prompt cache does the rest. A history that no longer
   matches (compression, an edit, a retry after an error) opens a fresh

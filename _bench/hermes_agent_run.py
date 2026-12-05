@@ -40,7 +40,8 @@ def main():
     os.environ["HERMES_AGY_WIRE_LOG"] = str(wire)
 
     from run_agent import AIAgent
-    agent = AIAgent(provider="agy-acp", model=args.model, api_mode="chat_completions",
+    deltas = []
+    agent = AIAgent(stream_delta_callback=lambda *a, **k: deltas.append(a),provider="agy-acp", model=args.model, api_mode="chat_completions",
                     enabled_toolsets=args.toolsets.split(","), quiet_mode=True,
                     skip_memory=True, skip_background_review=True, cwd=str(SANDBOX),
                     reasoning_config={"enabled": True, "effort": args.effort},
@@ -58,7 +59,7 @@ def main():
                       if m.get("role") == "assistant" for tc in (m.get("tool_calls") or [])]
         print(json.dumps({"prompt": p[:60], "s": round(time.time() - t0, 1),
                           "final": (res.get("final_response") or "")[:400],
-                          "tools_so_far": tools_used, "failed": res.get("failed"),
+                          "tools_so_far": tools_used, "stream_deltas": len(deltas), "failed": res.get("failed"),
                           "error": str(res.get("error") or "")[:300]}, ensure_ascii=False), flush=True)
     sumfile = SANDBOX / "sum.txt"
     print(json.dumps({"sum.txt": sumfile.read_text(encoding="utf-8") if sumfile.is_file() else None}))

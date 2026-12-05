@@ -101,9 +101,34 @@ class TestChat(Base):
         self.assertIn("# Conversation so far", p[1]["text"])
 
     def test_stream_returns_chunks(self):
-        chunks = self.create([{"role": "user", "content": "hi"}], stream=True)
-        self.assertEqual(chunks[0].choices[0].delta.content, "ECHO: hi")
-        self.assertIsNotNone(chunks[1].usage)
+        chunks = list(self.create([{"role": "user", "content": "hi"}], stream=True))
+        text = "".join(c.choices[0].delta.content or "" for c in chunks if c.choices)
+        self.assertEqual(text, "ECHO: hi")
+        self.assertEqual([c.choices[0].finish_reason for c in chunks if c.choices][-1], "stop")
+        self.assertGreater(chunks[-1].usage.prompt_tokens, 0)
+
+    def test_stream_tool_calls_then_continue(self):
+        tools = [tool("add")]
+        msgs = [{"role": "user", "content": 'CALL add {"a": 1}'}]
+        chunks = list(self.create(msgs, tools, stream=True))
+        final = [c for c in chunks if c.choices][-1].choices[0]
+        self.assertEqual(final.finish_reason, "tool_calls")
+        tc = final.delta.tool_calls[0]
+        msgs += [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": tc.id, "type": "function",
+             "function": {"name": tc.function.name, "arguments": tc.function.arguments}}]},
+                 {"role": "tool", "tool_call_id": tc.id, "content": "1"}]
+        r = self.create(msgs, tools)
+        self.assertEqual(r.choices[0].message.content.strip(), "RESULT add: 1")
+
+    def test_abandoned_stream_frees_the_conversation(self):
+        msgs = [{"role": "user", "content": "one"}]
+        s = self.create(msgs, stream=True)
+        next(iter(s))
+        s.close()
+        r = self.create(msgs + [{"role": "assistant", "content": "x"},
+                                {"role": "user", "content": "two"}])
+        self.assertEqual(r.choices[0].message.content, "ECHO: two")
 
     def test_usage_reported(self):
         r = self.create([{"role": "user", "content": "hi"}])

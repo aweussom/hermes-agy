@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 900.0
 QUIET_S = 0.8                # wait this long after the last parallel tool call
 MAX_CONVERSATIONS = 24
+LOCK_WAIT_S = 60.0           # a request waiting for the same conversation's previous one
 PLACEHOLDER_MODELS = {"", "agy", "agy-acp", "default"}
 DROPPED_CALL_TEXT = ("hermes-agy: Hermes did not run this call (it drops duplicate calls and "
                      "calls over its limits). Do not retry it unchanged.")
@@ -195,13 +196,6 @@ class _Awaitable(SimpleNamespace):
         return self
 
 
-class _Chunks(list):
-    def __await__(self):
-        if False:
-            yield
-        return self
-
-
 def _tool_call(call_id: str, name: str, arguments: str) -> Any:
     try:
         from agent.acp_openai_bridge import build_openai_tool_call
@@ -228,22 +222,89 @@ def _completion(model: str, text: str, reasoning: str, tool_calls: list, usage: 
         model=model)
 
 
-def _to_chunks(completion: _Awaitable) -> _Chunks:
-    choice = completion.choices[0]
-    msg = choice.message
-    deltas = None
-    if msg.tool_calls:
-        deltas = [SimpleNamespace(index=i, id=tc.id, type="function",
-                                  function=SimpleNamespace(name=tc.function.name,
-                                                           arguments=tc.function.arguments))
-                  for i, tc in enumerate(msg.tool_calls)]
-    delta = SimpleNamespace(role="assistant", content=msg.content or None, tool_calls=deltas,
-                            reasoning_content=msg.reasoning_content, reasoning=msg.reasoning)
-    return _Chunks([
-        SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=choice.finish_reason)],
-                        model=completion.model, usage=None),
-        SimpleNamespace(choices=[], model=completion.model, usage=completion.usage),
-    ])
+def _chunk(model: str, delta: SimpleNamespace, finish: str | None = None) -> SimpleNamespace:
+    return SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=finish)],
+                           model=model, usage=None)
+
+
+def _delta(**kw) -> SimpleNamespace:
+    base = dict(role="assistant", content=None, tool_calls=None, reasoning_content=None,
+                reasoning=None)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+class TurnStream:
+    """OpenAI-style chunk stream of one completion, text as agy produces it.
+    Holds the conversation lock until exhausted or closed; an abandoned
+    stream leaves the turn unsettled, so the next request opens a new
+    session."""
+
+    def __init__(self, engine, rt, conv, model, timeout, norm):
+        self.engine, self.rt, self.conv = engine, rt, conv
+        self.model, self.timeout, self.norm = model, timeout, norm
+        self._released = False
+        self._gen = self._run()
+
+    def _release(self) -> None:
+        if not self._released:
+            self._released = True
+            self.conv.lock.release()
+
+    def _run(self):
+        try:
+            events = self.engine._events(self.rt, self.conv, self.timeout)
+            while True:
+                try:
+                    kind, piece = next(events)
+                except StopIteration as stop:
+                    calls, usage = stop.value
+                    break
+                if kind == "text":
+                    yield _chunk(self.model, _delta(content=piece))
+                else:
+                    yield _chunk(self.model, _delta(reasoning_content=piece, reasoning=piece))
+            tool_calls = self.engine._settle(self.conv, self.norm, calls)
+            deltas = [SimpleNamespace(index=i, id=tc.id, type="function",
+                                      function=SimpleNamespace(name=tc.function.name,
+                                                               arguments=tc.function.arguments))
+                      for i, tc in enumerate(tool_calls)] or None
+            yield _chunk(self.model, _delta(tool_calls=deltas),
+                         "tool_calls" if tool_calls else "stop")
+            usage_obj = _completion(self.model, "", "", [], usage).usage
+            yield SimpleNamespace(choices=[], model=self.model, usage=usage_obj)
+        finally:
+            self._release()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._gen)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._gen)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+    def __await__(self):
+        if False:
+            yield
+        return self
+
+    def close(self) -> None:
+        self._gen.close()
+        self._release()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # -- conversations --
@@ -325,7 +386,8 @@ class Engine:
     # the request
 
     def complete(self, *, key: str, messages: list[dict], tools: list[dict] | None,
-                 model: str | None, effort: str | None, timeout: float) -> _Awaitable:
+                 model: str | None, effort: str | None, timeout: float,
+                 stream: bool = False) -> Any:
         specs = mcp_specs(tools)
         rt = self._runtime_for(specs)
         rt.offer(specs)
@@ -337,15 +399,16 @@ class Engine:
         want_model = None if (model or "") in PLACEHOLDER_MODELS else model
 
         if conv is not None:
-            conv.lock.acquire()
+            if not conv.lock.acquire(timeout=LOCK_WAIT_S):
+                raise AgyError(f"hermes-agy: conversation {key} is still busy with another request")
             rest_raw = messages[len(conv.seen):] if _is_prefix(conv.seen, norm) else None
             if conv.held and rest_raw is not None and rest_raw and all(
                     m.get("role") in ("tool", "user") for m in rest_raw) and any(
                     m.get("role") == "tool" for m in rest_raw):
                 self._resolve_held(rt, conv, rest_raw)
                 conv.seen = norm
-                return self._finish(rt, conv, model or rt.default_model or "agy", timeout,
-                                    norm, lock_held=True)
+                return self._respond(rt, conv, model or rt.default_model or "agy", timeout,
+                                     norm, stream)
             if (not conv.held and not conv.chan.turn_active and rest_raw
                     and all(m.get("role") == "user" for m in rest_raw)):
                 try:
@@ -354,8 +417,8 @@ class Engine:
                 except Exception:
                     conv.lock.release()
                     raise
-                return self._finish(rt, conv, model or rt.default_model or "agy", timeout,
-                                    norm, lock_held=True)
+                return self._respond(rt, conv, model or rt.default_model or "agy", timeout,
+                                     norm, stream)
             conv.lock.release()
             logger.info("hermes-agy: history diverged for %s; new agy session", key)
             self._drop(rt, key, conv)
@@ -369,8 +432,7 @@ class Engine:
             conv.lock.release()
             self._drop(rt, key, conv)
             raise
-        return self._finish(rt, conv, model or rt.default_model or "agy", timeout, norm,
-                            lock_held=True)
+        return self._respond(rt, conv, model or rt.default_model or "agy", timeout, norm, stream)
 
     def _resolve_held(self, rt: AgyRuntime, conv: Conversation, rest_raw: list[dict]) -> None:
         results = {str(m.get("tool_call_id")): _text_of(m.get("content"))
@@ -387,28 +449,43 @@ class Engine:
             rt.release(call)
         conv.held = []
 
-    def _finish(self, rt, conv, model, timeout, norm, lock_held) -> _Awaitable:
+    def _respond(self, rt, conv, model, timeout, norm, stream):
+        """Caller holds conv.lock; whoever consumes the turn releases it."""
+        if stream:
+            return TurnStream(self, rt, conv, model, timeout, norm)
         try:
-            text, reasoning, calls, usage = self._consume(rt, conv, timeout)
-            tool_calls = [_tool_call(c.call_id, c.name, json.dumps(c.arguments, ensure_ascii=False))
-                          for c in calls]
-            conv.held = calls
-            conv.seen = norm + [("assistant", tuple(c.call_id for c in calls))]
-            return _completion(model, text, reasoning, tool_calls, usage)
+            text, reasoning = [], []
+            events = self._events(rt, conv, timeout)
+            while True:
+                try:
+                    kind, piece = next(events)
+                except StopIteration as stop:
+                    calls, usage = stop.value
+                    break
+                (text if kind == "text" else reasoning).append(piece)
+            tool_calls = self._settle(conv, norm, calls)
+            return _completion(model, "".join(text), "".join(reasoning), tool_calls, usage)
         finally:
-            if lock_held:
-                conv.lock.release()
+            conv.lock.release()
 
-    def _consume(self, rt: AgyRuntime, conv: Conversation, timeout: float):
+    @staticmethod
+    def _settle(conv, norm, calls) -> list:
+        conv.held = calls
+        conv.seen = norm + [("assistant", tuple(c.call_id for c in calls))]
+        return [_tool_call(c.call_id, c.name, json.dumps(c.arguments, ensure_ascii=False))
+                for c in calls]
+
+    def _events(self, rt: AgyRuntime, conv: Conversation, timeout: float):
+        """Yields ("text" | "reasoning", piece); returns (held calls, usage)."""
         q = conv.chan.q
-        text, reasoning, calls = [], [], []
+        calls = []
         announced, failed = set(), set()
         deadline = time.monotonic() + timeout
         last_call = 0.0
         while True:
             now = time.monotonic()
             if calls and len(calls) >= len(announced - failed) and now - last_call >= QUIET_S:
-                return "".join(text), "".join(reasoning), calls, None
+                return calls, None
             if now >= deadline:
                 rt.cancel(conv.chan)
                 raise AgyError(f"agy produced no answer within {timeout:.0f}s")
@@ -425,9 +502,11 @@ class Engine:
                 su = upd.get("sessionUpdate")
                 content = upd.get("content") or {}
                 if su == "agent_message_chunk" and content.get("type") == "text":
-                    text.append(content.get("text") or "")
+                    if content.get("text"):
+                        yield "text", content["text"]
                 elif su == "agent_thought_chunk" and content.get("type") == "text":
-                    reasoning.append(content.get("text") or "")
+                    if content.get("text"):
+                        yield "reasoning", content["text"]
                 elif su == "tool_call" and (upd.get("name") or "").startswith(TOOL_PREFIX):
                     announced.add(upd.get("toolCallId"))
                 elif su == "tool_call_update" and upd.get("status") == "failed":
@@ -440,7 +519,7 @@ class Engine:
                     err = payload["error"]
                     raise AgyError(f"agy: {err.get('message', err) if isinstance(err, dict) else err}")
                 result = payload.get("result") or {}
-                return "".join(text), "".join(reasoning), [], result.get("usage") or {}
+                return [], result.get("usage") or {}
 
     def close(self) -> None:
         with self.lock:
@@ -508,5 +587,5 @@ class HermesAgyClient:
         completion = engine.complete(
             key=conversation_key(messages, extra.get("_hagy_session_id")),
             messages=messages, tools=tools, model=model,
-            effort=extra.get("_hagy_effort") or reasoning_effort, timeout=t)
-        return _to_chunks(completion) if stream else completion
+            effort=extra.get("_hagy_effort") or reasoning_effort, timeout=t, stream=bool(stream))
+        return completion

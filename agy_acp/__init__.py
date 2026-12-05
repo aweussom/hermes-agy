@@ -63,6 +63,7 @@ profile = AgyACPProfile(
     default_aux_model="",
     fallback_models=FALLBACK_MODELS,
     supports_vision=True,
+    supports_streaming=True,     # create(stream=True) yields text as agy produces it
 )
 
 register_provider(profile)
