@@ -41,3 +41,7 @@
       Hermes' `get_provider_profile("agy-acp")`.
 - [x] Live model list (2026-12-06): `discover_models`/`fetch_models` from
       `agy models`, folded to base models with their effort levels.
+- [x] Concurrent conversations live (2026-12-06, `_bench/live_concurrent.py`):
+      two conversations held tool calls at the same time through one agy
+      and each got its own answer. MCP `_meta`
+      `antigravity.google/conversation_id` equals the ACP session id.

@@ -473,6 +473,8 @@ class AgyRuntime:
         chan.q.put(("call", call))
 
     def _channel_for(self, meta: dict) -> SessionChannel | None:
+        # agy's _meta carries "antigravity.google/conversation_id", which is
+        # the ACP sessionId (checked live 2026-12-06).
         with self.chan_lock:
             chans = dict(self.channels)
         for v in meta.values():
