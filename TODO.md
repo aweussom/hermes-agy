@@ -6,8 +6,6 @@
       completions that hand back tool calls report 0 tokens and the final
       one reports the whole turn. Hermes' per-step accounting is off;
       totals are right.
-- [ ] Model list: `fetch_models`/`discover_models` from a live
-      session/new instead of the static FALLBACK_MODELS.
 - [ ] Does a tool the server stops listing disappear for the model? Not
       probed. Calls to a tool the current request did not offer are
       refused before they reach Hermes (2026-12-06), so this is about the
@@ -41,3 +39,5 @@
 - [x] `/usage` (2026-12-06): `fetch_account_usage` from `agy usage --json`
       (oauth only), windows scoped per model family. Checked through
       Hermes' `get_provider_profile("agy-acp")`.
+- [x] Live model list (2026-12-06): `discover_models`/`fetch_models` from
+      `agy models`, folded to base models with their effort levels.

@@ -32,6 +32,19 @@ class AgyACPProfile(ProviderProfile):
             from client import HermesAgyClient
         return HermesAgyClient(**client_kwargs)
 
+    def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
+        """The account's live list from `agy models`, by base model."""
+        try:
+            from .models import fetch_models
+        except ImportError:
+            from models import fetch_models
+        return fetch_models()
+
+    def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None,
+                     timeout: float = 30.0) -> list[str] | None:
+        found = self.discover_models()
+        return [m["id"] for m in found] if found else None
+
     def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
         """Hermes /usage: the Google plan's quota windows from `agy usage --json`."""
         if os.environ.get("HERMES_AGY_AUTH", "oauth") != "oauth":
