@@ -15,7 +15,8 @@ for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+PLUGIN = ROOT / "agy_acp"
+sys.path.insert(0, str(PLUGIN))
 
 import client as C  # noqa: E402
 from runtime import AgyError, AgyRuntime  # noqa: E402
@@ -215,7 +216,7 @@ class TestSafety(Base):
             rt.close()
 
     def test_hook_allows_only_hermes_tools(self):
-        hook = ROOT / "hagy_hook.py"
+        hook = PLUGIN / "hagy_hook.py"
         log = self.home / "denied.jsonl"
 
         def decide(name):
