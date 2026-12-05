@@ -56,6 +56,15 @@ gateway; it printed nothing and hung for 400 s, with `-v` refused
 ("Unsupported gateway CLI options"). AIAgent runs the same agent loop
 (system prompt, tool schemas, dispatch, approvals) in-process.
 
+**Update 2026-12-06:** wrong diagnosis. The hang was the junction loop of
+the entry above (the plugin dir linked to the repo root), not the CLI.
+With `agy_acp/` linked, `hermes chat -Q --oneshot -q ...` answers, and
+`--resume <id>` in a second invocation reaches the same agy session: the
+gateway daemon (`hermes gateway run --idle-exit`) runs the agent and
+keeps the plugin's agy process alive between CLI calls, so the resumed
+question went to agy as its 43 characters. Both routes are usable;
+AIAgent stays the quicker test.
+
 ## agy's per-tool `background: "always"` for parallel tool calls
 
 Tried 2026-12-06 (`_bench/live_loop.py --task`, gemini-4-neon low; the

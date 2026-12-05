@@ -72,6 +72,12 @@ Environment knobs: `HERMES_AGY_AUTH` (`oauth` default, or `api-key`),
 `HERMES_AGY_COMMAND` (path to agy), `HERMES_AGY_WIRE_LOG` (JSONL log of
 every ACP and MCP message: contains your conversation, keep it local).
 
+Under the Hermes CLI the agent runs in Hermes' gateway daemon, which
+keeps the plugin, and so agy and its sessions, alive between `hermes
+chat` invocations (`--resume` continues the same agy session). Hermes
+stages a copy of the plugin under `$HERMES_HOME/runtime/provider-plugins/`;
+restart the gateway after changing the plugin.
+
 ## How it works
 
 ```

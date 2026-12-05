@@ -16,9 +16,6 @@
 - [ ] Hermes auxiliary calls (titles, compression) open their own agy
       session each (no session id, keyed by a hash). Check how many there
       are in a long session; maybe route them to a cheaper model.
-- [ ] Hermes CLI/gateway path: `hermes chat -q` hung (first-run default
-      plugin install, then the gateway); the plugin was only exercised
-      through `run_agent.AIAgent`. Try a configured Hermes home.
 - [ ] Linux/macOS run (paths, `python -I`, process shutdown).
 
 ## Done
@@ -45,3 +42,7 @@
       two conversations held tool calls at the same time through one agy
       and each got its own answer. MCP `_meta`
       `antigravity.google/conversation_id` equals the ACP session id.
+- [x] Hermes CLI (2026-12-06): `hermes chat -Q --oneshot` works; the
+      gateway daemon hosts the plugin (a staged copy under
+      `$HERMES_HOME/runtime/provider-plugins/`) and keeps agy alive, so
+      `--resume` in a new CLI call continued the same agy session.
