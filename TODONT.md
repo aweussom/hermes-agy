@@ -55,3 +55,19 @@ plugins (pm runtime, network) and the one-shot query goes through the
 gateway; it printed nothing and hung for 400 s, with `-v` refused
 ("Unsupported gateway CLI options"). AIAgent runs the same agent loop
 (system prompt, tool schemas, dispatch, approvals) in-process.
+
+## agy's per-tool `background: "always"` for parallel tool calls
+
+Tried 2026-12-06 (`_bench/live_loop.py --task`, gemini-4-neon low; the
+value set is `"off"` | `"always"`, from agy's own error for a bad value).
+
+**Verdict:** leave it off; serial calls are cheaper.
+
+**Why not:** by default agy runs the calls of one model step one after
+another (each is its own Hermes round trip, no model work in between).
+With `"always"` both read_file calls did arrive together and came back to
+Hermes as one batch, but agy runs them as background tasks and offers the
+model its `manage_task` tool to wait on them: the model called it twice
+(denied by our hook) and spent an extra step. Input tokens for the same
+task: 5,007 against 2,375. Allowing `manage_task` would add agy's harness
+behaviour back. Serial calls cost only latency.

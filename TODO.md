@@ -9,13 +9,6 @@
       completions that hand back tool calls report 0 tokens and the final
       one reports the whole turn. Hermes' per-step accounting is off;
       totals are right.
-- [ ] `background` per tool in mcp_config.json (`tools.<name>:
-      {eager, background}`). agy ran the three calls of one model step one
-      after another with real Hermes (terminal, terminal, read_file:
-      each announced only after the previous completed), while the
-      agentry probe on 2026-12-05 saw four calls dispatched within a
-      second. Does `background: true` let agy run them concurrently, and
-      what else does it change?
 - [ ] Model list: `fetch_models`/`discover_models` from a live
       session/new instead of the static FALLBACK_MODELS.
 - [ ] `/usage` in Hermes: `fetch_account_usage` from `agy usage --json`

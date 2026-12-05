@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--effort", default="low")
     ap.add_argument("--auth", default="oauth", choices=["oauth", "api-key"])
     ap.add_argument("--slow", type=float, default=0)
+    ap.add_argument("--task", help="replace the default task prompt (follow-up skipped)")
     args = ap.parse_args()
     SCRATCH.mkdir(exist_ok=True)
     SANDBOX.mkdir(exist_ok=True)
@@ -105,6 +106,10 @@ def main():
                 {"role": "user", "content": "Read a.txt and b.txt, add the two numbers with "
                  "add_numbers, and tell me the sum."}]
     try:
+        if args.task:
+            messages[-1]["content"] = args.task
+            loop(client, messages, args.model, args.effort, args.slow, "task")
+            return
         loop(client, messages, args.model, args.effort, args.slow, "task")
         messages.append({"role": "user", "content": "Which file held the larger number? One line."})
         loop(client, messages, args.model, args.effort, args.slow, "follow-up")

@@ -96,7 +96,8 @@ Hermes AIAgent ──create(messages, tools)──▶ HermesAgyClient (client.py
   because Hermes applies its own approval policy when it runs the tool.
 - Parallel calls: agy runs the calls of one model step one after another
   (observed), so each comes back to Hermes as its own round trip, with no
-  model work in between. Calls that do arrive together are batched (0.8 s
+  model work in between (agy's `background` tool flag batches them but
+  costs an extra model step: TODONT). Calls that do arrive together are batched (0.8 s
   quiet window). A held call Hermes never answers (it drops duplicates and
   calls over its limits) is answered with an error.
 
