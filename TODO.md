@@ -11,10 +11,9 @@
 - [ ] `/usage` in Hermes: `fetch_account_usage` from `agy usage --json`
       (agentry's parser; never `agy -p /usage`, which is a model turn).
 - [ ] Does a tool the server stops listing disappear for the model? Not
-      probed; the plugin offers the union of every request's tools, so a
-      call to a tool the current request did not offer would currently
-      reach Hermes. Refuse it in `_on_call` against the requesting
-      conversation's tool set.
+      probed. Calls to a tool the current request did not offer are
+      refused before they reach Hermes (2026-12-06), so this is about the
+      model wasting a step, not safety.
 - [ ] Images out: agy's `generate_image` is not offered (the lean agent
       has `tools: []`). Hermes has its own image tools; nothing to do
       unless those prove worse.

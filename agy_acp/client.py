@@ -314,6 +314,7 @@ class Conversation:
         self.chan = chan
         self.seen: list[tuple] = []
         self.held: list[HeldCall] = []
+        self.tools: set[str] = set()     # names the current request offered
         self.lock = threading.Lock()
 
 
@@ -401,6 +402,7 @@ class Engine:
         if conv is not None:
             if not conv.lock.acquire(timeout=LOCK_WAIT_S):
                 raise AgyError(f"hermes-agy: conversation {key} is still busy with another request")
+            conv.tools = set(specs)
             rest_raw = messages[len(conv.seen):] if _is_prefix(conv.seen, norm) else None
             if conv.held and rest_raw is not None and rest_raw and all(
                     m.get("role") in ("tool", "user") for m in rest_raw) and any(
@@ -425,6 +427,7 @@ class Engine:
 
         conv = self._new_conv(rt, key)
         conv.lock.acquire()
+        conv.tools = set(specs)
         try:
             rt.select(conv.chan, want_model, effort)
             rt.prompt(conv.chan, flatten(messages))
@@ -482,9 +485,10 @@ class Engine:
         announced, failed = set(), set()
         deadline = time.monotonic() + timeout
         last_call = 0.0
+        arrived = 0
         while True:
             now = time.monotonic()
-            if calls and len(calls) >= len(announced - failed) and now - last_call >= QUIET_S:
+            if calls and arrived >= len(announced - failed) and now - last_call >= QUIET_S:
                 return calls, None
             if now >= deadline:
                 rt.cancel(conv.chan)
@@ -495,6 +499,14 @@ class Engine:
             except queue.Empty:
                 continue
             if kind == "call":
+                if payload.name not in conv.tools:
+                    # agy lists every tool any request offered; this one did not.
+                    payload.answer(f"hermes-agy: tool {payload.name} is not available in this "
+                                   "conversation", is_error=True)
+                    rt.release(payload)
+                    arrived += 1
+                    continue
+                arrived += 1
                 calls.append(payload)
                 last_call = time.monotonic()
             elif kind == "update":

@@ -206,6 +206,13 @@ class TestTools(Base):
         self.assertEqual(len(self.created), 1)
         self.assertEqual(r.choices[0].message.tool_calls[0].function.name, "a")
 
+    def test_tool_from_another_conversation_is_refused(self):
+        self.create([{"role": "user", "content": "hi"}], [tool("a"), tool("secret")], sid="other")
+        r = self.create([{"role": "user", "content": "CALL secret {}"}], [tool("a")], sid="mine")
+        self.assertIsNone(r.choices[0].message.tool_calls)
+        self.assertIn("RESULT secret: ERROR hermes-agy: tool secret is not available",
+                      r.choices[0].message.content)
+
     def test_two_conversations_at_once(self):
         import threading
         tools = [tool("a")]
