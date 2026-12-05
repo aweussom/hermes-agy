@@ -129,6 +129,19 @@ class TestChat(Base):
         r = self.create(msgs + [{"role": "assistant", "content": "x"},
                                 {"role": "user", "content": "two"}])
         self.assertEqual(r.choices[0].message.content, "ECHO: two")
+        p = self.prompts()                 # the abandoned turn's session is not reused
+        self.assertNotEqual(p[0]["sid"], p[1]["sid"])
+        self.assertIn("# Conversation so far", p[1]["text"])
+
+    def test_failed_turn_is_not_continued(self):
+        msgs = [{"role": "user", "content": "one"}]
+        self.create(msgs)
+        conv = self.engine.convs["hermes:s1"]
+        conv.broken = True                 # as after a timeout or an agy error
+        self.create(msgs + [{"role": "assistant", "content": "x"},
+                            {"role": "user", "content": "two"}])
+        p = self.prompts()
+        self.assertNotEqual(p[0]["sid"], p[1]["sid"])
 
     def test_usage_reported(self):
         r = self.create([{"role": "user", "content": "hi"}])
@@ -268,6 +281,11 @@ class TestHelpers(unittest.TestCase):
         a = [{"role": "assistant", "content": "x", "tool_calls": [{"id": "1"}]}]
         b = [{"role": "assistant", "content": "y (tidied)", "tool_calls": [{"id": "1"}]}]
         self.assertEqual(C.normalize(a), C.normalize(b))
+
+    def test_normalize_keeps_one_entry_per_message(self):
+        msgs = [{"role": "user", "content": "a"}, {"role": "function", "content": "f"},
+                {"role": "assistant", "content": "b"}]
+        self.assertEqual(len(C.normalize(msgs)), len(msgs))
 
     def test_key_prefers_session_id(self):
         self.assertEqual(C.conversation_key([], "abc"), "hermes:abc")

@@ -110,7 +110,18 @@ def normalize(messages: list[dict]) -> list[tuple]:
             out.append(("assistant", tuple(_call_id(tc) for tc in (m.get("tool_calls") or []))))
         elif role == "tool":
             out.append(("tool", str(m.get("tool_call_id") or ""), _text_of(m.get("content")).strip()))
+        else:                    # keep indices aligned with the raw messages
+            out.append(("other", str(role), _text_of(m.get("content")).strip()))
     return out
+
+
+def _drain(q: queue.Queue) -> None:
+    """Drop events left over from an earlier turn of this session."""
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            return
 
 
 def _is_prefix(seen: list[tuple], norm: list[tuple]) -> bool:
@@ -244,11 +255,14 @@ class TurnStream:
         self.engine, self.rt, self.conv = engine, rt, conv
         self.model, self.timeout, self.norm = model, timeout, norm
         self._released = False
+        self._settled = False
         self._gen = self._run()
 
     def _release(self) -> None:
         if not self._released:
             self._released = True
+            if not self._settled:        # abandoned or failed mid-turn
+                self.conv.broken = True
             self.conv.lock.release()
 
     def _run(self):
@@ -265,6 +279,7 @@ class TurnStream:
                 else:
                     yield _chunk(self.model, _delta(reasoning_content=piece, reasoning=piece))
             tool_calls = self.engine._settle(self.conv, self.norm, calls)
+            self._settled = True
             deltas = [SimpleNamespace(index=i, id=tc.id, type="function",
                                       function=SimpleNamespace(name=tc.function.name,
                                                                arguments=tc.function.arguments))
@@ -315,6 +330,7 @@ class Conversation:
         self.seen: list[tuple] = []
         self.held: list[HeldCall] = []
         self.tools: set[str] = set()     # names the current request offered
+        self.broken = False              # a turn failed: never continue this session
         self.lock = threading.Lock()
 
 
@@ -402,8 +418,15 @@ class Engine:
         if conv is not None:
             if not conv.lock.acquire(timeout=LOCK_WAIT_S):
                 raise AgyError(f"hermes-agy: conversation {key} is still busy with another request")
+            with self.lock:
+                current = self.convs.get(key) is conv and self.runtime is rt and not rt.closed
+            if not current:              # dropped or agy restarted while we waited
+                conv.lock.release()
+                conv = None
+        if conv is not None:
             conv.tools = set(specs)
-            rest_raw = messages[len(conv.seen):] if _is_prefix(conv.seen, norm) else None
+            rest_raw = (messages[len(conv.seen):]
+                        if not conv.broken and _is_prefix(conv.seen, norm) else None)
             if conv.held and rest_raw is not None and rest_raw and all(
                     m.get("role") in ("tool", "user") for m in rest_raw) and any(
                     m.get("role") == "tool" for m in rest_raw):
@@ -415,6 +438,7 @@ class Engine:
                     and all(m.get("role") == "user" for m in rest_raw)):
                 try:
                     rt.select(conv.chan, want_model, effort)
+                    _drain(conv.chan.q)
                     rt.prompt(conv.chan, user_blocks(rest_raw))
                 except Exception:
                     conv.lock.release()
@@ -456,6 +480,7 @@ class Engine:
         """Caller holds conv.lock; whoever consumes the turn releases it."""
         if stream:
             return TurnStream(self, rt, conv, model, timeout, norm)
+        ok = False
         try:
             text, reasoning = [], []
             events = self._events(rt, conv, timeout)
@@ -467,8 +492,11 @@ class Engine:
                     break
                 (text if kind == "text" else reasoning).append(piece)
             tool_calls = self._settle(conv, norm, calls)
+            ok = True
             return _completion(model, "".join(text), "".join(reasoning), tool_calls, usage)
         finally:
+            if not ok:
+                conv.broken = True
             conv.lock.release()
 
     @staticmethod
