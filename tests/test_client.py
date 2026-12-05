@@ -277,6 +277,17 @@ class TestSafety(Base):
 
 
 class TestHelpers(unittest.TestCase):
+    def test_start_lock_excludes_a_second_holder(self):
+        import runtime as R
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "start.lock"
+            with R._StartLock(path):
+                with self.assertRaises(AgyError):
+                    with R._StartLock(path, wait_s=0.5):
+                        pass
+            with R._StartLock(path, wait_s=0.5):    # free again
+                pass
+
     def test_normalize_ignores_assistant_text(self):
         a = [{"role": "assistant", "content": "x", "tool_calls": [{"id": "1"}]}]
         b = [{"role": "assistant", "content": "y (tidied)", "tool_calls": [{"id": "1"}]}]

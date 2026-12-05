@@ -105,6 +105,68 @@ def resolve_agy() -> str:
     return str(cand) if cand.is_file() else "agy"
 
 
+class _StartLock:
+    """Cross-process lock on a file in the gemini dir. Hermes can run the
+    plugin in several processes at once (the gateway daemon, a script, a
+    second CLI); they share the gemini dir, and agy reads mcp_config.json
+    (bridge port, token, eager names) only at launch. Held from writing the
+    config until agy has listed the tools, so one process' agy never reads
+    another's config and connects to the wrong bridge."""
+
+    def __init__(self, path: Path, wait_s: float = 120.0):
+        self.path, self.wait_s, self.f = path, wait_s, None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "a+b")
+        deadline = time.monotonic() + self.wait_s
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() > deadline:
+                    self.f.close()
+                    raise AgyError(f"another process held {self.path} for {self.wait_s:.0f}s")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        self.f.close()
+        return False
+
+
+_LOG_SEQ = iter(range(1, 1 << 30))
+STALE_LOG_S = 24 * 3600
+
+
+def _remove_stale_logs(log_dir: Path) -> None:
+    """Old per-process agy logs. One still open by a live agy cannot be
+    removed on Windows; on POSIX only day-old ones are touched."""
+    now = time.time()
+    for f in log_dir.glob("hermes-agy-acp-*.log"):
+        try:
+            if now - f.stat().st_mtime > STALE_LOG_S:
+                f.unlink()
+        except OSError:
+            pass
+
+
 class AgyRuntime:
     def __init__(self, *, auth: str = "oauth", eager_tools: list[str] | tuple = (),
                  agy_path: str | list | None = None, gemini_dir_name: str | None = None,
@@ -136,14 +198,22 @@ class AgyRuntime:
         self.default_model: str | None = None
         self._meta_logged = False
 
-        self._write_agent()
-        self._write_hooks()
-        self._write_mcp_config()
-        self.agy_log = self.gemini_home / "antigravity-cli" / "log" / "hermes-agy-acp.log"
-        self.agy_log.parent.mkdir(parents=True, exist_ok=True)
+        # One log per runtime: other processes' agy may hold theirs open.
+        log_dir = self.gemini_home / "antigravity-cli" / "log"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        _remove_stale_logs(log_dir)
+        self.agy_log = log_dir / f"hermes-agy-acp-{os.getpid()}-{next(_LOG_SEQ)}.log"
         self.agy_log.unlink(missing_ok=True)
         self._agy_log_pos = 0
+        self.proc = None
+        self.closed = False
+        with _StartLock(self.gemini_home / "config" / "hermes-agy-start.lock"):
+            self._write_agent()
+            self._write_hooks()
+            self._write_mcp_config()
+            self._launch(auth, agy_path, extra_env)
 
+    def _launch(self, auth, agy_path, extra_env) -> None:
         env = dict(os.environ)
         if auth == "api-key":
             if not env.get("GEMINI_API_KEY", "").strip():
@@ -174,6 +244,8 @@ class AgyRuntime:
             if self.eager and not self.bridge.wait_listed(60):
                 raise AgyError("agy never listed the plugin's MCP tools (see its log: "
                                f"{self.agy_log})")
+            if not self.eager:
+                self.bridge.wait_listed(5)    # best effort: agy has read the config
         except Exception:
             self.close()
             raise
@@ -497,7 +569,7 @@ class AgyRuntime:
         self.closed = True
         self.bridge.close()
         try:
-            if self.proc.poll() is None:
+            if self.proc is not None and self.proc.poll() is None:
                 self.proc.terminate()
                 self.proc.wait(timeout=5)
         except Exception:
