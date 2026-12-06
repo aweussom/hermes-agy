@@ -38,7 +38,7 @@ Working prototype, not packaged, never published. Checked live on
 |---|---|---|---|
 | Windows 11 | pass | pass | pass |
 | Linux, Raspberry Pi 4 (Debian 13, aarch64) | pass | pass | pass |
-| macOS 27.2, Mac Studio (arm64) | pass | pass, in Terminal.app | pass, in Terminal.app |
+| macOS 27.2, Mac Studio (arm64) | pass | pass | pass |
 
 See TODO.md for what is missing (Android, per-step token counts) and
 TODONT.md for what was tried and dropped.
@@ -63,10 +63,10 @@ TODONT.md for what was tried and dropped.
   - **Linux:** a file in `~/.gemini/antigravity-cli/`. The plugin links
     that file into its own dir at start (symlink, else hardlink, else
     copy) and changes nothing else in `~/.gemini`.
-  - **macOS:** the Keychain. An ssh session cannot open it (agy then says
-    "Please sign in"), so start Hermes from a terminal on the Mac itself.
-    A Hermes gateway started there also serves CLI calls arriving over
-    ssh.
+  - **macOS:** the Keychain, which reaches the plugin's dir by itself when
+    Hermes runs in your login session (a terminal, or a per-user
+    LaunchAgent). Only a Hermes started from an ssh session or as a
+    system-wide LaunchDaemon cannot open it (agy says "Please sign in").
   - **No browser (ssh):** `ssh -t host 'agy -p "Reply with exactly: OK"'`,
     open the URL it prints elsewhere and paste the code back within about
     a minute.
@@ -170,5 +170,6 @@ $env:HERMES_HOME="...\_scratch\hermes-home"; .venv-hermes\Scripts\python.exe _be
 The Hermes benches need a Hermes install (`.venv-hermes`, built from a
 hermes-agent checkout with `uv sync --frozen` and `UV_PROJECT_ENVIRONMENT`
 pointing here) and a scratch Hermes home with the plugin linked (see
-Install). On macOS, `_bench/mac_live.sh` runs the live checks in one go;
-start it in Terminal.app, not over ssh. Live benches spend Google quota.
+Install). `_bench/mac_live.sh` runs the live checks in one go on a Mac;
+start it in Terminal.app there (over ssh agy cannot open the Keychain).
+Live benches spend Google quota.

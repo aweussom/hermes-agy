@@ -21,9 +21,6 @@
       agy/shim/gateway children; developer option on 14+, adb on 12-13),
       termux-wake-lock and battery optimisation. Needs: model and Android
       version, Termux with sshd.
-- [ ] macOS: what happens when the Hermes gateway has idled out and a CLI
-      call over ssh must start a new one (does Hermes' osascript launch
-      land in the GUI session, so the Keychain is reachable?). Untested.
 
 ## Done
 
