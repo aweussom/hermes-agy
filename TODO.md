@@ -44,8 +44,14 @@
       when agy exits; bridge survives non-message JSON and bounds its
       handshake; stopReason mapped, cancelled calls not handed over.
       44 offline tests; live loop and aux run on Windows as before
-      (4 steps = 1 prompt, 44-char follow-up). Not rerun on the Pi or
-      the Mac.
+      (4 steps = 1 prompt, 44-char follow-up). Rerun the same day on
+      the Pi (44 tests, live loop: 4 steps = 1 prompt, 44-char
+      follow-up) and the Mac (44 tests with the venv's Python 3.14; the
+      system 3.9 cannot run the tests; live run not repeated). The Pi
+      run found a bug the new test for a failed start caught: on Linux
+      `close()` does not wake a thread blocked in `accept()`, so a
+      closed bridge kept listening. Sockets are now shut down before
+      they are closed.
 
 - [x] macOS (2026-12-06, Mac Studio arm64, macOS 27.2, agy 1.5.25 from
       install.sh, Hermes venv with uv's Python 3.14; the system Python is

@@ -49,10 +49,22 @@ class McpConnection:
     def close(self) -> None:
         with self.lock:
             self.closed = True
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        _shut(self.sock)
+
+
+def _shut(sock: socket.socket) -> None:
+    """Close a socket another thread may be blocked on. On Linux close()
+    alone does not wake a blocked accept() or recv(), and a listening
+    socket then keeps listening; shutdown() does. Elsewhere shutdown() of
+    a listening socket fails and close() does the waking."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 
 class McpBridge:
@@ -85,6 +97,9 @@ class McpBridge:
             try:
                 sock, _ = self.server.accept()
             except OSError:
+                return
+            if self._stopped:
+                _shut(sock)
                 return
             threading.Thread(target=self._serve, args=(sock,), name="hagy-bridge-conn",
                              daemon=True).start()
@@ -202,10 +217,7 @@ class McpBridge:
 
     def close(self) -> None:
         self._stopped = True
-        try:
-            self.server.close()
-        except OSError:
-            pass
+        _shut(self.server)
         with self.conn_lock:
             conns, self.connections = list(self.connections), []
         for conn in conns:
