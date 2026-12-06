@@ -1,6 +1,6 @@
 # Code review (Claude Fable 5.2, 2026-12-06)
 
-Scope: security and stability, at commit `f866b13`. Not maturity or
+Scope: security and stability, at commit `037762a`. Not maturity or
 deployment; the project is a few hours old.
 
 Read line by line: all of `agy_acp/` and `tests/fake_agy.py`. The tests
