@@ -70,9 +70,9 @@ python _bench\live_loop.py
 $env:HERMES_HOME="$PWD\_scratch\hermes-home"; .venv-hermes\Scripts\python.exe _bench\hermes_agent_run.py
 ```
 
-Test machines (2026-12-06): Linux on `pi@172.16.172.2` (Raspberry Pi,
-aarch64) and macOS on `tommyl@<tailscale-ip>` (Byobu is the login shell;
-`ssh -T host cmd` skips it). Both have agy in `~/.local/bin`, uv in
+Test machines (2026-12-06): Linux on a Raspberry Pi (aarch64) and macOS
+on a Mac Studio (Byobu is the login shell; `ssh -T host cmd` skips it).
+Their ssh addresses are in `CLAUDE.local.md` (not in git). Both have agy in `~/.local/bin`, uv in
 `~/.uv-venv`, the repo in `~/hermes-agy` with `.venv-hermes`. On the Mac,
 agy cannot reach the Keychain login over ssh: live runs go through
 `_bench/mac_live.sh` started in Terminal.app.

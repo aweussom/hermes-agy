@@ -172,3 +172,16 @@ hermes-agent checkout with `uv sync --frozen` and `UV_PROJECT_ENVIRONMENT`
 pointing here) and a scratch Hermes home with the plugin linked (see
 Install). `_bench/mac_live.sh` runs the live checks in one go on a Mac.
 Live benches spend Google quota.
+
+## Support and terms
+
+A personal project, published as it is: no support promise, and it may
+change without notice. Bug reports are welcome.
+
+The plugin drives Google's Antigravity CLI with your own login or API
+key. Whether your Google plan's terms allow using its quota from another
+harness is for you to check; that risk is yours.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

@@ -4,3 +4,4 @@ __pycache__/
 venv/
 _scratch/
 *.jsonl
+CLAUDE.local.md
