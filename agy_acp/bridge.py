@@ -12,6 +12,7 @@ import logging
 import secrets
 import socket
 import threading
+import time
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -89,10 +90,8 @@ class McpBridge:
                              daemon=True).start()
 
     def _serve(self, sock: socket.socket) -> None:
-        f = sock.makefile("r", encoding="utf-8", errors="replace", newline="\n")
         try:
-            sock.settimeout(10)
-            first = f.readline().strip()
+            first = self._read_token(sock)
             if not secrets.compare_digest(first, self.token):
                 logger.warning("hermes-agy bridge: connection with a wrong token refused")
                 sock.close()
@@ -101,6 +100,7 @@ class McpBridge:
         except OSError:
             sock.close()
             return
+        f = sock.makefile("r", encoding="utf-8", errors="replace", newline="\n")
         conn = McpConnection(sock, self)
         with self.conn_lock:
             self.connections.append(conn)
@@ -115,8 +115,14 @@ class McpBridge:
                 except ValueError:
                     logger.warning("hermes-agy bridge: non-JSON line %r", line[:120])
                     continue
+                if not isinstance(msg, dict):
+                    logger.warning("hermes-agy bridge: JSON that is not a message %r", line[:120])
+                    continue
                 self.wire_log("mcp<<", msg)
-                self._handle(conn, msg)
+                try:
+                    self._handle(conn, msg)
+                except Exception:      # one bad message must not end the connection
+                    logger.exception("hermes-agy bridge: handling %r failed", line[:120])
         except OSError:
             pass
         finally:
@@ -124,6 +130,25 @@ class McpBridge:
             with self.conn_lock:
                 if conn in self.connections:
                     self.connections.remove(conn)
+
+    @staticmethod
+    def _read_token(sock: socket.socket, limit: int = 128, wait_s: float = 10.0) -> str:
+        """The first line of a new connection, before it is trusted: at most
+        `limit` bytes and `wait_s` seconds in total."""
+        deadline = time.monotonic() + wait_s
+        buf = bytearray()
+        while len(buf) <= limit:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return ""
+            sock.settimeout(left)
+            b = sock.recv(1)
+            if not b:
+                return ""
+            if b == b"\n":
+                return buf.decode("ascii", "replace").strip()
+            buf += b
+        return ""
 
     def _handle(self, conn: McpConnection, msg: dict) -> None:
         method, msg_id = msg.get("method"), msg.get("id")

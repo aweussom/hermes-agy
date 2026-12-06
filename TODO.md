@@ -22,7 +22,30 @@
       termux-wake-lock and battery optimisation. Needs: model and Android
       version, Termux with sshd.
 
+- [ ] Async path: `create()` still does its setup (session/new, prompt)
+      synchronously before returning its awaitable; only the stream's
+      `__anext__` waits in a thread. Needs a look at how Hermes calls it
+      with HERMES_SKIP_ASYNC_WRAP before changing.
+- [ ] Bridge token files of a crashed process stay in the gemini dir
+      (`config/hermes-agy-bridge-<pid>-<n>.token`, dead tokens). Not
+      removed by age: a long-running gateway's file is old and in use.
+
 ## Done
+
+- [x] Code review fixes (2026-12-06; three reviews, CODE-REVIEW-*.md,
+      checked against the code by a fourth model). Routing by agy's
+      `_meta` key into running turns only; anon conversations compare
+      assistant text; abandoned turns cancelled, their calls answered,
+      idle expiry for held calls, LRU skips busy entries; per-key
+      serialisation and the restart race; start lock held until agy
+      lists (also with no tools); atomic owner-only writes, hook copied
+      into the gemini dir, token file instead of argv; latched fallback
+      check; one cleanup path for a failed start; pending requests fail
+      when agy exits; bridge survives non-message JSON and bounds its
+      handshake; stopReason mapped, cancelled calls not handed over.
+      44 offline tests; live loop and aux run on Windows as before
+      (4 steps = 1 prompt, 44-char follow-up). Not rerun on the Pi or
+      the Mac.
 
 - [x] macOS (2026-12-06, Mac Studio arm64, macOS 27.2, agy 1.5.25 from
       install.sh, Hermes venv with uv's Python 3.14; the system Python is

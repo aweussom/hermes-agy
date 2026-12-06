@@ -319,5 +319,216 @@ class TestHelpers(unittest.TestCase):
         self.assertTrue(k1.startswith("anon:"))
 
 
+class TestReviewFixes(Base):
+    """What the 2026-12-06 code review found (CODE-REVIEW-*.md)."""
+
+    def wait_for(self, cond, seconds=10):
+        import time
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def test_call_is_routed_only_by_agys_session_key_and_only_into_a_running_turn(self):
+        import runtime as R
+        self.create([{"role": "user", "content": "hi"}], [tool("a")])
+        rt = self.engine.runtime
+        chan = self.engine.convs["hermes:s1"].chan
+        self.assertIsNone(rt._channel_for({"some.other/field": chan.sid}))
+        self.assertIsNone(rt._channel_for({R.META_SESSION_KEY: chan.sid}))     # idle
+        self.assertIsNone(rt._channel_for({}))
+        chan.turn_active = True
+        try:
+            self.assertIs(rt._channel_for({R.META_SESSION_KEY: chan.sid}), chan)
+            self.assertIsNone(rt._channel_for({R.META_SESSION_KEY: "unknown"}))  # no guessing
+        finally:
+            chan.turn_active = False
+
+    def test_unanswered_held_call_expires(self):
+        tools = [tool("a")]
+        self.create([{"role": "user", "content": "CALL a {}"}], tools)
+        conv = self.engine.convs["hermes:s1"]
+        call = conv.held[0]
+        old = C.HELD_IDLE_S
+        C.HELD_IDLE_S = -1.0           # already expired, whatever the clock resolution
+        try:
+            self.create([{"role": "user", "content": "hi"}], tools, sid="s2")
+        finally:
+            C.HELD_IDLE_S = old
+        self.assertNotIn("hermes:s1", self.engine.convs)
+        self.assertTrue(call.answered)
+        self.assertTrue(self.wait_for(lambda: not conv.chan.turn_active))     # agy was told to stop
+
+    def test_lru_skips_a_conversation_in_use(self):
+        tools = [tool("a")]
+        old = C.MAX_CONVERSATIONS
+        C.MAX_CONVERSATIONS = 2
+        try:
+            self.create([{"role": "user", "content": "CALL a {}"}], tools)    # s1 holds a call
+            for sid in ("s2", "s3", "s4"):
+                self.create([{"role": "user", "content": "hi"}], tools, sid=sid)
+        finally:
+            C.MAX_CONVERSATIONS = old
+        self.assertEqual(set(self.engine.convs), {"hermes:s1", "hermes:s4"})
+        self.assertEqual(len(self.engine.runtime.channels), 2)
+
+    def test_two_first_requests_for_one_session_leave_no_orphan(self):
+        import threading
+        tools = [tool("a")]
+        self.create([{"role": "user", "content": "warm up"}], tools, sid="w")
+        out = []
+
+        def run():
+            out.append(self.create([{"role": "user", "content": "CALL a {}"}], tools, sid="x"))
+
+        ts = [threading.Thread(target=run) for _ in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(30)
+        self.assertEqual(len(out), 2)
+        rt = self.engine.runtime
+        self.assertEqual(len(rt.channels), 2)          # "w" and one for "x"
+        self.assertIn(self.engine.convs["hermes:x"].chan.sid, rt.channels)
+        self.assertEqual(len(rt.held), 1)              # the loser's call was answered
+
+    def test_stream_closed_mid_turn_answers_its_calls(self):
+        tools = [tool("a")]
+        s = self.create([{"role": "user", "content": "CALL a {}"}], tools, stream=True)
+        conv = self.engine.convs["hermes:s1"]
+        self.assertTrue(self.wait_for(lambda: not conv.chan.q.empty()))   # the call is queued
+        s.close()                                      # nothing was read from the stream
+        rt = self.engine.runtime
+        self.assertTrue(conv.broken)
+        self.assertEqual(rt.held, {})
+        self.assertTrue(self.wait_for(lambda: not conv.chan.turn_active))
+
+    def test_anonymous_callers_with_the_same_opening_do_not_share_a_session(self):
+        opening = [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "Hi"}]
+        r = self.create(opening, sid=None)
+        mine = opening + [{"role": "assistant", "content": r.choices[0].message.content},
+                          {"role": "user", "content": "more"}]
+        self.create(mine, sid=None)                    # the same caller continues
+        theirs = opening + [{"role": "assistant", "content": "a different answer"},
+                            {"role": "user", "content": "next"}]
+        self.create(theirs, sid=None)                  # another caller, same opening
+        p = self.prompts()
+        self.assertEqual(p[1]["sid"], p[0]["sid"])
+        self.assertEqual(p[1]["text"], "more")
+        self.assertNotEqual(p[2]["sid"], p[0]["sid"])
+        self.assertIn("a different answer", p[2]["text"])
+
+    def test_user_text_survives_when_the_last_call_was_dropped(self):
+        tools = [tool("a"), tool("b")]
+        msgs = [{"role": "user", "content": "CALL a {}\nCALL b {}"}]
+        r1 = self.create(msgs, tools)
+        by_name = {t.function.name: t.id for t in r1.choices[0].message.tool_calls}
+        first = r1.choices[0].message.tool_calls[0].function.name   # the other one is last
+        msgs += [assistant_with(r1),
+                 {"role": "tool", "tool_call_id": by_name[first], "content": "ok"},
+                 {"role": "user", "content": "also check c"}]
+        r2 = self.create(msgs, tools)
+        self.assertIn(f"RESULT {first}: ok\n\n[The user added, while the tool ran:]\nalso check c",
+                      r2.choices[0].message.content)
+
+    def test_bridge_token_is_in_an_owner_only_file_not_in_the_config(self):
+        self.create([{"role": "user", "content": "hi"}], [tool("a")])
+        rt = self.engine.runtime
+        config = rt.gemini_home / "config"
+        self.assertNotIn(rt.bridge.token, (config / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(rt.token_file.read_text(encoding="utf-8"), rt.bridge.token)
+        if os.name != "nt":
+            self.assertEqual(rt.token_file.stat().st_mode & 0o077, 0)
+            self.assertEqual((config / "mcp_config.json").stat().st_mode & 0o077, 0)
+        token_file = rt.token_file
+        self.engine.close()
+        self.assertFalse(token_file.exists())
+
+    def test_hooks_json_names_a_hook_inside_the_gemini_dir(self):
+        self.create([{"role": "user", "content": "hi"}])
+        config = self.engine.runtime.gemini_home / "config"
+        hooks = json.loads((config / "hooks.json").read_text(encoding="utf-8"))
+        command = hooks["hermes-agy-lockdown"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn(str(config / "hagy_hook.py"), command)
+        self.assertNotIn(str(PLUGIN), command)
+        self.assertEqual((config / "hagy_hook.py").read_text(encoding="utf-8"),
+                         (PLUGIN / "hagy_hook.py").read_text(encoding="utf-8"))
+
+    def test_bridge_survives_json_that_is_not_a_message(self):
+        import socket
+        self.create([{"role": "user", "content": "hi"}])
+        bridge = self.engine.runtime.bridge
+        with socket.create_connection(("127.0.0.1", bridge.port), timeout=10) as sock:
+            sock.sendall((bridge.token + "\n").encode())
+            sock.sendall(b'[]\nnull\n7\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+            reply = json.loads(sock.makefile("r", encoding="utf-8").readline())
+        self.assertEqual(reply, {"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    def test_bridge_refuses_an_overlong_or_wrong_first_line(self):
+        import socket
+        self.create([{"role": "user", "content": "hi"}])
+        bridge = self.engine.runtime.bridge
+        for first in (b"x" * 5000 + b"\n", b"wrong\n"):
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=10) as sock:
+                try:
+                    sock.sendall(first + b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+                    answer = sock.recv(100)
+                except OSError:
+                    answer = b""
+                self.assertEqual(answer, b"")
+
+    def test_request_fails_at_once_when_agy_is_gone(self):
+        import time
+        self.create([{"role": "user", "content": "hi"}])
+        rt = self.engine.runtime
+        rt.proc.kill()
+        self.assertTrue(self.wait_for(lambda: rt.closed))
+        t0 = time.monotonic()
+        with self.assertRaises(AgyError):
+            rt.request("session/new", {"cwd": rt.cwd, "mcpServers": []}, timeout=60)
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_failed_start_leaves_no_bridge_behind(self):
+        import socket
+        seen = {}
+        real_init = AgyRuntime._start
+
+        def spy(rt, *a, **kw):
+            try:
+                return real_init(rt, *a, **kw)
+            finally:
+                seen["port"] = rt.bridge.port
+                seen["token_file"] = rt.token_file
+
+        AgyRuntime._start = spy
+        try:
+            with self.assertRaises(AgyError):
+                AgyRuntime(auth="api-key", agy_path=[sys.executable, str(FAKE)], home=self.home,
+                           extra_env={"FAKE_AGY_HOME": str(self.home), "GEMINI_API_KEY": ""})
+        finally:
+            AgyRuntime._start = real_init
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", seen["port"]), timeout=2).close()
+        self.assertFalse(seen["token_file"].exists())
+
+    def test_fallback_is_latched_and_the_runtime_retired(self):
+        rt = AgyRuntime(agy_path=[sys.executable, str(FAKE)], home=self.home,
+                        extra_env={"FAKE_AGY_HOME": str(self.home)})
+        try:
+            agent = rt.gemini_home / "agents" / "hermes-agy.md"
+            body = agent.read_text(encoding="utf-8")
+            agent.unlink()
+            with self.assertRaises(AgyError):
+                rt.open_session()
+            agent.write_text(body, encoding="utf-8")   # agy would not say it again
+            with self.assertRaises(AgyError):
+                rt._check_agent_loaded()
+            self.assertTrue(rt.closed)
+        finally:
+            rt.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -125,7 +125,8 @@ Hermes AIAgent ──create(messages, tools)──▶ HermesAgyClient (client.py
 
 - agy reads `<gemini-dir>/config/mcp_config.json` only at launch, so that
   file names a fixed server: `mcp_shim.py`, which relays to the plugin's
-  localhost bridge (token-checked). Every tool name Hermes has offered so
+  localhost bridge (token-checked; the token is in an owner-only file
+  whose path the shim gets, not in the config or on a command line). Every tool name Hermes has offered so
   far is listed `eager` (agy hides non-eager config tools behind a
   meta-tool the lean agent does not have), with `timeoutSeconds: -1`
   (calls given to agy through ACP time out after 3 minutes; a Hermes
@@ -148,8 +149,10 @@ Hermes AIAgent ──create(messages, tools)──▶ HermesAgyClient (client.py
   costs an extra model step: TODONT). Calls that do arrive together are
   batched (0.8 s quiet window). A held call Hermes never answers (it drops
   duplicates and calls over its limits) is answered with an error.
-- A turn that fails, times out or is abandoned mid-stream is never
-  continued: the next request opens a new session.
+- A turn that fails, times out or is abandoned mid-stream is cancelled in
+  agy and never continued: the next request opens a new session. Tool
+  calls nobody comes back for are answered with an error after
+  `HERMES_AGY_HELD_IDLE_S` (default 6 hours).
 - agy reports token usage only when its turn ends, so Hermes sees 0 for
   the steps that hand back tool calls and the whole turn on the last one.
 

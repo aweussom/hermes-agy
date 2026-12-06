@@ -27,17 +27,34 @@ says how to use it; TODO.md and TODONT.md hold open work and dead ends
 
 - The plugin's gemini dir is `~/.gemini-hermes-agy-<auth>`, never agentry's
   dirs. Everything in it that the plugin writes (agent, hooks.json,
-  mcp_config.json) is rewritten at every start. From `~/.gemini` it only
+  mcp_config.json, a copy of hagy_hook.py) is rewritten at every start,
+  atomically (temp file + `os.replace`), owner-only. From `~/.gemini` it only
   links agy's login file (Linux), never reads or changes anything there.
 - Several Hermes processes may share the gemini dir. Writing
   mcp_config.json through agy's first tools/list stays under the start
-  lock; each runtime has its own agy log file.
+  lock (a start without that list fails); each runtime has its own agy
+  log file and its own bridge token file. hooks.json names the hook copy
+  in the gemini dir, never a path inside one process' plugin copy.
+- The bridge token is never in argv or in mcp_config.json: the shim gets
+  the path of an owner-only file.
+- A tools/call is routed only by agy's `_meta` conversation id, and only
+  into a session whose turn is running. No fallback: refuse instead.
 - agy silently falls back to its full default agent when the named agent
   is missing; every session/new checks agy's log and refuses on fallback.
+  The refusal is latched and that agy is closed (the next request starts
+  a new one).
 - MCP tools go in mcp_config.json with `timeoutSeconds` and an eager
   entry per tool name. Not ACP `mcpServers` (3-minute cap).
 - A held call is always answered: with Hermes' result, an error for a
-  call Hermes dropped, or an error when the conversation is abandoned.
+  call Hermes dropped, or an error when the conversation is abandoned
+  (history diverged, stream closed mid-turn, turn failed, or nobody came
+  back for `HERMES_AGY_HELD_IDLE_S`, default 6 h). Abandoning also sends
+  session/cancel.
+- One request at a time per conversation key from lookup to prompt; a
+  request in that stretch counts as busy for the restart decision.
+- Conversations without a Hermes session id (key `anon:`) also compare
+  assistant text before continuing a session: the key is only a hash of
+  the first two messages.
 - A failed, timed-out or abandoned turn marks its conversation broken;
   it is never continued.
 - oauth mode strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH`

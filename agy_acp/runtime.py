@@ -54,6 +54,9 @@ AUTH_METHODS = {"api-key": "gemini-api-key", "oauth": "oauth-personal"}
 EFFORT_LADDER = ["low", "medium", "high", "xhigh", "max"]
 EFFORT_MAP = {"none": "low", "minimal": "low", "ultra": "max"}
 FALLBACK_MARK = "not found, falling back to default"
+# The key in agy's MCP tools/call _meta that carries the ACP sessionId
+# (checked live 2026-12-06).
+META_SESSION_KEY = "antigravity.google/conversation_id"
 AGENT_BODY = (
     "You are the language model behind Hermes, an agent harness. Hermes "
     "sends its own instructions, the conversation and its tools. Follow "
@@ -72,12 +75,14 @@ class HeldCall:
         self.name, self.arguments = name, arguments
         self.call_id = "hagy_" + secrets.token_hex(8)
         self.answered = False
-        self.cancelled = False
+        self.cancelled = False          # agy withdrew it (notifications/cancelled)
+        self._lock = threading.Lock()
 
     def answer(self, text: str, is_error: bool = False) -> bool:
-        if self.answered:
-            return False
-        self.answered = True
+        with self._lock:
+            if self.answered:
+                return False
+            self.answered = True
         return self.conn.reply(self.msg_id, {"content": [{"type": "text", "text": text}],
                                              "isError": is_error})
 
@@ -186,11 +191,35 @@ def _share_login(own_dir: Path, source_dir: Path) -> list[str]:
                     how = "hardlink"
                 except OSError:
                     shutil.copy2(src, dst)
+                    os.chmod(dst, 0o600)
                     how = "copy"
             done.append(f"{name}: {how}")
         except OSError as e:
             logger.warning("hermes-agy: could not share agy's login file %s: %s", name, e)
     return done
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a file other processes (their agy included) may be reading:
+    owner-only, complete or not there at all."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        for attempt in range(40):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:      # Windows: a reader has the target open
+                if attempt == 39:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _remove_stale_logs(log_dir: Path) -> None:
@@ -221,12 +250,33 @@ class AgyRuntime:
         self.gemini_dir_name = gemini_dir_name or f".gemini-hermes-agy-{auth}"
         self.gemini_home = Path(home or Path.home()) / self.gemini_dir_name
         self.cwd = str(Path(cwd).resolve()) if cwd else str(self.gemini_home / "scratch")
-        os.makedirs(self.cwd, exist_ok=True)
-        self._wire = open(wire_log, "a", encoding="utf-8") if wire_log else None
+        self.proc = None
+        self.closed = False
+        self.bridge = None
+        self.token_file: Path | None = None
+        self._wire = None
         self._wire_lock = threading.Lock()
-
         self.offered: dict[str, dict] = dict(initial_tools or {})   # MCP name -> spec
         self.offer_lock = threading.Lock()
+        self._agent_lock = threading.Lock()
+        self._fallback = False
+        self._log_tail = b""
+        try:
+            self._start(wire_log, agy_path, extra_env, home)
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, wire_log, agy_path, extra_env, home) -> None:
+        auth = self.auth
+        os.makedirs(self.cwd, exist_ok=True)
+        if wire_log:                 # whole conversations: owner-only
+            fd = os.open(wire_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            self._wire = os.fdopen(fd, "a", encoding="utf-8")
+            try:
+                os.chmod(wire_log, 0o600)
+            except OSError:
+                pass
         self.bridge = McpBridge(self._list_tools, self._on_call, self._on_cancel, self._log_wire)
         self.held: dict[tuple[int, Any], HeldCall] = {}    # (id(conn), msg_id) -> call
         self.channels: dict[str, SessionChannel] = {}
@@ -245,11 +295,16 @@ class AgyRuntime:
                                   Path(home or Path.home()) / ".gemini" / "antigravity-cli")
             if shared:
                 logger.info("hermes-agy: agy's file login shared: %s", ", ".join(shared))
-        self.agy_log = log_dir / f"hermes-agy-acp-{os.getpid()}-{next(_LOG_SEQ)}.log"
+        seq = next(_LOG_SEQ)
+        self.agy_log = log_dir / f"hermes-agy-acp-{os.getpid()}-{seq}.log"
         self.agy_log.unlink(missing_ok=True)
         self._agy_log_pos = 0
-        self.proc = None
-        self.closed = False
+        # The bridge token stays out of argv and out of the shared config:
+        # the shim gets the path of this owner-only file.
+        config_dir = self.gemini_home / "config"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        self.token_file = config_dir / f"hermes-agy-bridge-{os.getpid()}-{seq}.token"
+        _write_private(self.token_file, self.bridge.token)
         with _StartLock(self.gemini_home / "config" / "hermes-agy-start.lock"):
             self._write_agent()
             self._write_hooks()
@@ -258,6 +313,7 @@ class AgyRuntime:
 
     def _launch(self, auth, agy_path, extra_env) -> None:
         env = dict(os.environ)
+        env.update(extra_env or {})
         if auth == "api-key":
             if not env.get("GEMINI_API_KEY", "").strip():
                 raise AgyError("api-key auth needs GEMINI_API_KEY in the environment")
@@ -266,7 +322,6 @@ class AgyRuntime:
             for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"):
                 env.pop(k, None)
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        env.update(extra_env or {})
         exe = agy_path or resolve_agy()
         cmd = (list(exe) if isinstance(exe, (list, tuple)) else [exe]) + ["acp", "--disable-telemetry", "--gemini-dir", self.gemini_dir_name,
                "--agent", AGENT_NAME, "--log-file", str(self.agy_log)]
@@ -284,11 +339,11 @@ class AgyRuntime:
         threading.Thread(target=self._stderr, name="hagy-agy-stderr", daemon=True).start()
         try:
             self._initialize()
-            if self.eager and not self.bridge.wait_listed(60):
+            # agy lists the server's tools once it has read mcp_config.json,
+            # eager names or not; only then may the start lock go.
+            if not self.bridge.wait_listed(60):
                 raise AgyError("agy never listed the plugin's MCP tools (see its log: "
                                f"{self.agy_log})")
-            if not self.eager:
-                self.bridge.wait_listed(5)    # best effort: agy has read the config
         except Exception:
             self.close()
             raise
@@ -298,28 +353,34 @@ class AgyRuntime:
     def _write_agent(self) -> None:
         d = self.gemini_home / "agents"
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{AGENT_NAME}.md").write_text(
+        _write_private(
+            d / f"{AGENT_NAME}.md",
             f"---\nname: {AGENT_NAME}\ndescription: Hermes' model, tools served over MCP.\n"
-            "excludeDefaultComponents: true\ntools: []\n---\n" + AGENT_BODY + "\n",
-            encoding="utf-8")
+            "excludeDefaultComponents: true\ntools: []\n---\n" + AGENT_BODY + "\n")
 
     def _write_hooks(self) -> None:
         d = self.gemini_home / "config"
         d.mkdir(parents=True, exist_ok=True)
-        command = (f'"{os.path.normpath(sys.executable)}" -I "{HERE / "hagy_hook.py"}" '
+        # hooks.json is shared by every process using this gemini dir, and
+        # Hermes may run the plugin from a staged copy that is later removed:
+        # the hook it names is a copy inside the gemini dir.
+        hook = d / "hagy_hook.py"
+        _write_private(hook, (HERE / "hagy_hook.py").read_text(encoding="utf-8"))
+        command = (f'"{os.path.normpath(sys.executable)}" -I "{hook}" '
                    f'{TOOL_PREFIX} "{d / "hermes-agy-hook-denied.jsonl"}"')
         config = {"hermes-agy-lockdown": {"enabled": True, "PreToolUse": [
             {"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]}}
-        (d / "hooks.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        _write_private(d / "hooks.json", json.dumps(config, indent=2))
 
     def _write_mcp_config(self) -> None:
         d = self.gemini_home / "config"
         entry = {"command": os.path.normpath(sys.executable),
-                 "args": ["-I", str(HERE / "mcp_shim.py"), str(self.bridge.port), self.bridge.token],
+                 "args": ["-I", str(HERE / "mcp_shim.py"), str(self.bridge.port),
+                          str(self.token_file)],
                  "timeoutSeconds": self.call_timeout_s,
                  "tools": {name: {"eager": True} for name in self.eager}}
-        (d / "mcp_config.json").write_text(
-            json.dumps({"mcpServers": {SERVER_NAME: entry}}, indent=2), encoding="utf-8")
+        _write_private(d / "mcp_config.json",
+                       json.dumps({"mcpServers": {SERVER_NAME: entry}}, indent=2))
 
     # -- JSON-RPC plumbing --
 
@@ -353,6 +414,8 @@ class AgyRuntime:
         q: queue.Queue = queue.Queue(maxsize=1)
         self.pending[msg_id] = q
         try:
+            if self.closed:
+                raise AgyError(f"agy is not running ({method})")
             self._write({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
             resp = q.get(timeout=timeout)
         except queue.Empty:
@@ -396,6 +459,11 @@ class AgyRuntime:
             logger.exception("hermes-agy: agy reader stopped")
         finally:
             self.closed = True
+            for q in list(self.pending.values()):     # do not let them wait out their timeout
+                try:
+                    q.put_nowait({"error": {"message": "agy exited"}})
+                except queue.Full:
+                    pass
             with self.chan_lock:
                 chans = list(self.channels.values())
             for chan in chans:
@@ -444,14 +512,23 @@ class AgyRuntime:
             raise
 
     def _check_agent_loaded(self) -> None:
-        try:
-            with open(self.agy_log, "rb") as f:
-                f.seek(self._agy_log_pos)
-                chunk = f.read()
-        except OSError as e:
-            raise AgyError(f"cannot read agy's log {self.agy_log} to confirm the lean agent: {e}")
-        self._agy_log_pos += len(chunk)
-        if FALLBACK_MARK.encode() in chunk:
+        mark = FALLBACK_MARK.encode()
+        with self._agent_lock:
+            if not self._fallback:
+                try:
+                    with open(self.agy_log, "rb") as f:
+                        f.seek(self._agy_log_pos)
+                        chunk = f.read()
+                except OSError as e:
+                    raise AgyError(f"cannot read agy's log {self.agy_log} to confirm the "
+                                   f"lean agent: {e}")
+                self._agy_log_pos += len(chunk)
+                data = self._log_tail + chunk     # the mark may straddle two reads
+                self._log_tail = data[-len(mark):]
+                if mark in data:
+                    self._fallback = True         # agy may say it only once
+            fallback = self._fallback
+        if fallback:
             raise AgyError(f"agy did not load the lean agent {AGENT_NAME!r} and fell back to its "
                            f"full default agent; refusing to serve. See {self.agy_log}")
 
@@ -514,7 +591,7 @@ class AgyRuntime:
         try:
             self._check_agent_loaded()
         except AgyError:
-            self.close_session(sid)
+            self.close()             # this agy is not trusted again; the next request starts one
             raise
         chan = SessionChannel(sid)
         chan.model_id = self._record_models(result)
@@ -588,15 +665,15 @@ class AgyRuntime:
         chan.q.put(("call", call))
 
     def _channel_for(self, meta: dict) -> SessionChannel | None:
-        # agy's _meta carries "antigravity.google/conversation_id", which is
-        # the ACP sessionId (checked live 2026-12-06).
+        # Only the session agy names, and only while its turn runs. No
+        # guessing: a call that cannot be placed is refused, never handed
+        # to another conversation.
+        sid = meta.get(META_SESSION_KEY)
+        if not isinstance(sid, str):
+            return None
         with self.chan_lock:
-            chans = dict(self.channels)
-        for v in meta.values():
-            if isinstance(v, str) and v in chans:
-                return chans[v]
-        active = [c for c in chans.values() if c.turn_active]
-        return active[0] if len(active) == 1 else None
+            chan = self.channels.get(sid)
+        return chan if chan is not None and chan.turn_active else None
 
     def _on_cancel(self, conn: McpConnection, request_id: Any) -> None:
         call = self.held.pop((id(conn), request_id), None)
@@ -610,7 +687,8 @@ class AgyRuntime:
 
     def close(self) -> None:
         self.closed = True
-        self.bridge.close()
+        if self.bridge is not None:
+            self.bridge.close()
         try:
             if self.proc is not None and self.proc.poll() is None:
                 self.proc.terminate()
@@ -619,6 +697,17 @@ class AgyRuntime:
             try:
                 self.proc.kill()
             except Exception:
+                pass
+        if self.proc is not None:
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        if self.token_file is not None:
+            try:
+                self.token_file.unlink()
+            except OSError:
                 pass
         if self._wire:
             try:
