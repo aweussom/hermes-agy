@@ -13,6 +13,14 @@
 - [ ] Images out: agy's `generate_image` is not offered (the lean agent
       has `tools: []`). Hermes has its own image tools; nothing to do
       unless those prove worse.
+- [ ] Android: an old Samsung phone with DeX as a pocket Hermes box. agy's
+      install.sh ships a Bionic build for Termux; a proot distro inside
+      Termux gets the regular Linux arm64 build. Try proot first (Hermes'
+      wheels install as on the Pi; plain Termux would compile pydantic-core
+      and friends). Watch Android's phantom process killer (12+; kills
+      agy/shim/gateway children; developer option on 14+, adb on 12-13),
+      termux-wake-lock and battery optimisation. Needs: model and Android
+      version, Termux with sshd.
 - [ ] macOS run (Tommy has a Mac). Login there is in the Keychain, which
       should reach any gemini dir as the Windows keyring does; unchecked.
 
