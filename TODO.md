@@ -47,7 +47,9 @@
       (4 steps = 1 prompt, 44-char follow-up). Rerun the same day on
       the Pi (44 tests, live loop: 4 steps = 1 prompt, 44-char
       follow-up) and the Mac (44 tests with the venv's Python 3.14; the
-      system 3.9 cannot run the tests; live run not repeated). The Pi
+      system 3.9 cannot run the tests; `mac_live.sh` in Terminal.app:
+      live loop, real Hermes AIAgent 5,965 then 72 chars in 1 session,
+      CLI oneshot and --resume in the same session). The Pi
       run found a bug the new test for a failed start caught: on Linux
       `close()` does not wake a thread blocked in `accept()`, so a
       closed bridge kept listening. Sockets are now shut down before
