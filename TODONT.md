@@ -80,3 +80,19 @@ model its `manage_task` tool to wait on them: the model called it twice
 (denied by our hook) and spent an extra step. Input tokens for the same
 task: 5,007 against 2,375. Allowing `manage_task` would add agy's harness
 behaviour back. Serial calls cost only latency.
+
+## Reaching the macOS Keychain login over ssh through a running tmux server
+
+Tried 2026-12-06 on the Mac (macOS 27.2, agy 1.5.25, Byobu over tmux).
+
+**Verdict:** does not work; run live checks in Terminal.app
+(`_bench/mac_live.sh`).
+
+**Why not:** an ssh session gets its own security session in which the
+login keychain is locked (`security show-keychain-info`: "User
+interaction is not allowed"), so agy reports "Please sign in" even though
+the login is in the Keychain. The idea was that a tmux server started from
+Terminal.app would carry the GUI session, so a detached `tmux new-session`
+created over ssh would inherit it. The running Byobu server gave the same
+"Please sign in". Not tried: `security unlock-keychain` over ssh (needs
+the password typed into the session).

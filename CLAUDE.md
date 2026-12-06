@@ -8,42 +8,58 @@ says how to use it; TODO.md and TODONT.md hold open work and dead ends
 
 - `agy_acp/` is the plugin as Hermes loads it (link this folder, never
   the repo root: Hermes fingerprints the whole plugin dir).
-  - `__init__.py` profile (`agy-acp`): `create_client`, and
-    `build_api_kwargs_extras` passing Hermes' `session_id` and effort as
-    `_hagy_session_id` / `_hagy_effort` into `create()`.
+  - `__init__.py` profile (`agy-acp`): `create_client`, model list,
+    `/usage`, and `build_api_kwargs_extras` passing Hermes' `session_id`
+    and effort as `_hagy_session_id` / `_hagy_effort` into `create()`.
   - `client.py` the OpenAI facade and the Engine (conversation ↔ agy
-    session mapping, held calls, flattening).
+    session mapping, held calls, flattening, streaming).
   - `runtime.py` the agy process: ACP plumbing, lean agent, hook,
-    mcp_config.json, model ids.
+    mcp_config.json, start lock, login sharing, model ids.
   - `bridge.py` the MCP server (localhost TCP); `mcp_shim.py` the stdio
     relay agy starts; `hagy_hook.py` agy's PreToolUse hook. The shim and
     hook are stdlib only and run under `python -I`: no plugin imports.
+  - `models.py` (`agy models`), `usage.py` (`agy usage --json`).
 - `tests/` offline tests; `tests/fake_agy.py` speaks ACP and starts the
   MCP server from mcp_config.json like agy does.
 - `_bench/` live scripts (they spend Google quota).
 
 ## Invariants
 
-- The plugin's gemini dir is `~/.gemini-hermes-agy-<auth>`, never
-  `~/.gemini` and never agentry's dirs. Everything in it that the plugin
-  writes (agent, hooks.json, mcp_config.json) is rewritten at every start.
+- The plugin's gemini dir is `~/.gemini-hermes-agy-<auth>`, never agentry's
+  dirs. Everything in it that the plugin writes (agent, hooks.json,
+  mcp_config.json) is rewritten at every start. From `~/.gemini` it only
+  links agy's login file (Linux), never reads or changes anything there.
+- Several Hermes processes may share the gemini dir. Writing
+  mcp_config.json through agy's first tools/list stays under the start
+  lock; each runtime has its own agy log file.
 - agy silently falls back to its full default agent when the named agent
   is missing; every session/new checks agy's log and refuses on fallback.
 - MCP tools go in mcp_config.json with `timeoutSeconds` and an eager
   entry per tool name. Not ACP `mcpServers` (3-minute cap).
 - A held call is always answered: with Hermes' result, an error for a
   call Hermes dropped, or an error when the conversation is abandoned.
+- A failed, timed-out or abandoned turn marks its conversation broken;
+  it is never continued.
 - oauth mode strips `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH`
-  from agy's environment.
+  from agy's environment. Never `agy -p /usage` (a model turn); use
+  `agy usage --json`.
 - Wire logs contain whole conversations: local only.
 
 ## Commands
 
 ```powershell
-python -m unittest -v tests.test_client
+python -m unittest -v tests.test_client tests.test_usage
 python _bench\live_loop.py
 $env:HERMES_HOME="$PWD\_scratch\hermes-home"; .venv-hermes\Scripts\python.exe _bench\hermes_agent_run.py
 ```
 
+Test machines (2026-12-06): Linux on `pi@172.16.172.2` (Raspberry Pi,
+aarch64) and macOS on `tommyl@<tailscale-ip>` (Byobu is the login shell;
+`ssh -T host cmd` skips it). Both have agy in `~/.local/bin`, uv in
+`~/.uv-venv`, the repo in `~/hermes-agy` with `.venv-hermes`. On the Mac,
+agy cannot reach the Keychain login over ssh: live runs go through
+`_bench/mac_live.sh` started in Terminal.app.
+
 Every Python script sets UTF-8 explicitly (stdout/stderr reconfigure,
 `encoding="utf-8"` on every open/read_text/write_text/subprocess text).
+Shell scripts stay LF (`.gitattributes`).
