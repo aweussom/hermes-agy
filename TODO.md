@@ -21,11 +21,27 @@
       agy/shim/gateway children; developer option on 14+, adb on 12-13),
       termux-wake-lock and battery optimisation. Needs: model and Android
       version, Termux with sshd.
-- [ ] macOS run (Tommy has a Mac). Login there is in the Keychain, which
-      should reach any gemini dir as the Windows keyring does; unchecked.
+- [ ] macOS: what happens when the Hermes gateway has idled out and a CLI
+      call over ssh must start a new one (does Hermes' osascript launch
+      land in the GUI session, so the Keychain is reachable?). Untested.
 
 ## Done
 
+- [x] macOS (2026-12-06, Mac Studio arm64, macOS 27.2, agy 1.5.25 from
+      install.sh, Hermes venv with uv's Python 3.14; the system Python is
+      3.9): 30 offline tests pass. The login is in the Keychain (service
+      `gemini`, account `antigravity`), no file, and the plugin's own
+      gemini dir reaches it as on Windows. Over ssh it does not: ssh gets
+      its own security session with the login keychain locked ("User
+      interaction is not allowed"), so agy says "Please sign in" there;
+      a tmux server not started from the GUI session is no better. Run
+      in Terminal.app (`_bench/mac_live.sh`): live loop as elsewhere (4
+      steps = 1 prompt, 44-char follow-up), real Hermes AIAgent (5,965
+      then 72 chars in 1 session), `hermes chat --oneshot` and `--resume`
+      in the same agy conversation (log: 1 session/new, 2 messages).
+      Hermes starts its gateway through osascript; with that gateway
+      running in the GUI session, a CLI call over ssh worked (it is the
+      gateway that talks to agy).
 - [x] Linux (2026-12-06, Raspberry Pi 4, Debian 13 aarch64, Python 3.13,
       agy 1.5.25 from install.sh, which ships arm64 and musl builds): 30
       offline tests pass (first run of the fcntl start lock); live loop

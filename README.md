@@ -41,6 +41,10 @@ for what was tried and dropped.
   dir at start and changes nothing else in `~/.gemini`. Without a browser
   (SSH): `ssh -t host 'agy -p "Reply with exactly: OK"'`, open the URL it
   prints elsewhere and paste the code back within about a minute.
+  On macOS the login is in the Keychain, which an ssh session cannot
+  open (agy then says "Please sign in"): run Hermes from a terminal on
+  the Mac itself. A Hermes gateway started there keeps serving CLI calls
+  that arrive over ssh.
 - Hermes Agent with model-provider plugins (`external_process` profiles).
 - Python 3.11+ (whatever runs Hermes; the hook and MCP shim run under the
   same interpreter with `-I`).
