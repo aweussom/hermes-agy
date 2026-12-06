@@ -34,9 +34,13 @@ for what was tried and dropped.
 ## Requirements
 
 - agy (Google Antigravity CLI), signed in once with your Google account
-  (`agy`, then log in). The login lives in the OS keyring; the plugin uses
-  its own gemini dir (`~/.gemini-hermes-agy-oauth`) and never touches
-  `~/.gemini`.
+  (`agy`, then log in). The plugin uses its own gemini dir
+  (`~/.gemini-hermes-agy-oauth`). On Windows the login lives in the OS
+  keyring and reaches that dir by itself. On Linux agy keeps it as a file
+  in `~/.gemini/antigravity-cli/`; the plugin links that file into its own
+  dir at start and changes nothing else in `~/.gemini`. Without a browser
+  (SSH): `ssh -t host 'agy -p "Reply with exactly: OK"'`, open the URL it
+  prints elsewhere and paste the code back within about a minute.
 - Hermes Agent with model-provider plugins (`external_process` profiles).
 - Python 3.11+ (whatever runs Hermes; the hook and MCP shim run under the
   same interpreter with `-I`).

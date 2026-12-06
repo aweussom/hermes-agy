@@ -29,6 +29,12 @@
       at start (symlink, else hardlink, else copy; both names agy has used),
       never reading it. Headless login: `ssh -t host 'agy -p "Reply with
       exactly: OK"'` and paste the code back.
+      Real Hermes on the Pi (`uv sync --frozen`, Python 3.14, 15 s):
+      AIAgent with file+terminal tools, 2 prompts in 1 agy session (5,975
+      then 72 chars, cache reads 2,735 and 6,351 tokens); `hermes chat -Q
+      --oneshot -q ...` 60 s cold (gateway start on a Pi), and `--resume`
+      in a new CLI call 13 s, landing in the same agy conversation (agy's
+      log: one session/new, two user messages).
 - [x] Auxiliary calls and several processes (2026-12-06,
       `_bench/hermes_aux_run.py`): Hermes' title generation through
       `call_llm` works (provider agy-acp, no session id, 30 s timeout):
