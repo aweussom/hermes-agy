@@ -63,11 +63,8 @@ TODONT.md for what was tried and dropped.
   - **Linux:** a file in `~/.gemini/antigravity-cli/`. The plugin links
     that file into its own dir at start (symlink, else hardlink, else
     copy) and changes nothing else in `~/.gemini`.
-  - **macOS:** the Keychain, which reaches the plugin's dir by itself when
-    Hermes runs in your login session (a terminal, or a per-user
-    LaunchAgent). Only a Hermes started from an ssh session or as a
-    system-wide LaunchDaemon cannot open it (agy says "Please sign in").
-  - **No browser (ssh):** `ssh -t host 'agy -p "Reply with exactly: OK"'`,
+  - **macOS:** the Keychain, which reaches the plugin's dir by itself.
+  - **Headless Linux (ssh, no browser):** `ssh -t host 'agy -p "Reply with exactly: OK"'`,
     open the URL it prints elsewhere and paste the code back within about
     a minute.
 - Hermes Agent with model-provider plugins (`external_process` profiles).
@@ -170,6 +167,5 @@ $env:HERMES_HOME="...\_scratch\hermes-home"; .venv-hermes\Scripts\python.exe _be
 The Hermes benches need a Hermes install (`.venv-hermes`, built from a
 hermes-agent checkout with `uv sync --frozen` and `UV_PROJECT_ENVIRONMENT`
 pointing here) and a scratch Hermes home with the plugin linked (see
-Install). `_bench/mac_live.sh` runs the live checks in one go on a Mac;
-start it in Terminal.app there (over ssh agy cannot open the Keychain).
+Install). `_bench/mac_live.sh` runs the live checks in one go on a Mac.
 Live benches spend Google quota.
