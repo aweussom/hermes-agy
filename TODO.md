@@ -13,10 +13,22 @@
 - [ ] Images out: agy's `generate_image` is not offered (the lean agent
       has `tools: []`). Hermes has its own image tools; nothing to do
       unless those prove worse.
-- [ ] Linux/macOS run (paths, `python -I`, process shutdown).
+- [ ] macOS run (Tommy has a Mac). Login there is in the Keychain, which
+      should reach any gemini dir as the Windows keyring does; unchecked.
 
 ## Done
 
+- [x] Linux (2026-12-06, Raspberry Pi 4, Debian 13 aarch64, Python 3.13,
+      agy 1.5.25 from install.sh, which ships arm64 and musl builds): 30
+      offline tests pass (first run of the fcntl start lock); live loop
+      as on Windows (4 Hermes steps = 1 agy prompt, 44-char follow-up).
+      Found: on Linux agy's oauth login is a file,
+      `~/.gemini/antigravity-cli/antigravity-oauth-token`, not the keyring,
+      so the plugin's own gemini dir had no login (agy acp: "No browser is
+      available here"). The runtime now links that file into its gemini dir
+      at start (symlink, else hardlink, else copy; both names agy has used),
+      never reading it. Headless login: `ssh -t host 'agy -p "Reply with
+      exactly: OK"'` and paste the code back.
 - [x] Auxiliary calls and several processes (2026-12-06,
       `_bench/hermes_aux_run.py`): Hermes' title generation through
       `call_llm` works (provider agy-acp, no session id, 30 s timeout):

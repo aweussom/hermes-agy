@@ -155,6 +155,44 @@ _LOG_SEQ = iter(range(1, 1 << 30))
 STALE_LOG_S = 24 * 3600
 
 
+# Where agy keeps a file login: on Linux (no OS keyring in use) agy writes it
+# into its default gemini dir. Windows and macOS keep it in the OS keyring,
+# which any gemini dir reaches. Both names agy has used.
+LOGIN_FILES = ("antigravity-oauth-token", "jetski-standalone-oauth-token")
+
+
+def _share_login(own_dir: Path, source_dir: Path) -> list[str]:
+    """Make agy's file login visible in the plugin's gemini dir: symlink,
+    else hardlink, else copy. Never reads the token. Returns how each file
+    was shared, for the log."""
+    done = []
+    for name in LOGIN_FILES:
+        src, dst = source_dir / name, own_dir / name
+        if not src.is_file():
+            continue
+        try:
+            if dst.is_symlink() and dst.resolve() == src.resolve():
+                done.append(f"{name}: linked")
+                continue
+            own_dir.mkdir(parents=True, exist_ok=True)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            try:
+                dst.symlink_to(src)
+                how = "symlink"
+            except OSError:
+                try:
+                    os.link(src, dst)
+                    how = "hardlink"
+                except OSError:
+                    shutil.copy2(src, dst)
+                    how = "copy"
+            done.append(f"{name}: {how}")
+        except OSError as e:
+            logger.warning("hermes-agy: could not share agy's login file %s: %s", name, e)
+    return done
+
+
 def _remove_stale_logs(log_dir: Path) -> None:
     """Old per-process agy logs. One still open by a live agy cannot be
     removed on Windows; on POSIX only day-old ones are touched."""
@@ -202,6 +240,11 @@ class AgyRuntime:
         log_dir = self.gemini_home / "antigravity-cli" / "log"
         log_dir.mkdir(parents=True, exist_ok=True)
         _remove_stale_logs(log_dir)
+        if auth == "oauth":
+            shared = _share_login(self.gemini_home / "antigravity-cli",
+                                  Path(home or Path.home()) / ".gemini" / "antigravity-cli")
+            if shared:
+                logger.info("hermes-agy: agy's file login shared: %s", ", ".join(shared))
         self.agy_log = log_dir / f"hermes-agy-acp-{os.getpid()}-{next(_LOG_SEQ)}.log"
         self.agy_log.unlink(missing_ok=True)
         self._agy_log_pos = 0

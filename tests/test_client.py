@@ -288,6 +288,21 @@ class TestHelpers(unittest.TestCase):
             with R._StartLock(path, wait_s=0.5):    # free again
                 pass
 
+    def test_file_login_is_shared_into_own_dir(self):
+        import runtime as R
+        with tempfile.TemporaryDirectory() as d:
+            src, own = Path(d) / "src", Path(d) / "own"
+            src.mkdir()
+            (src / "antigravity-oauth-token").write_text("opaque", encoding="utf-8")
+            (own).mkdir()
+            (own / "antigravity-oauth-token").write_text("stale", encoding="utf-8")
+            done = R._share_login(own, src)
+            self.assertEqual(len(done), 1)
+            self.assertEqual((own / "antigravity-oauth-token").read_text(encoding="utf-8"), "opaque")
+            self.assertEqual(R._share_login(own, src), done if "copy" in done[0] or "hardlink" in done[0]
+                             else ["antigravity-oauth-token: linked"])
+            self.assertFalse((own / "jetski-standalone-oauth-token").exists())
+
     def test_normalize_ignores_assistant_text(self):
         a = [{"role": "assistant", "content": "x", "tool_calls": [{"id": "1"}]}]
         b = [{"role": "assistant", "content": "y (tidied)", "tool_calls": [{"id": "1"}]}]
