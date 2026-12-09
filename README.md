@@ -114,6 +114,31 @@ restart the gateway after changing the plugin.
 
 ## How it works
 
+For contrast, how [hermes-antigravity-oauth](https://github.com/neerazz/hermes-antigravity-oauth)
+(read at `e4d0752`, 2026-11-15) drives agy: it keeps one agy worker on
+stream-json stdin and writes each Hermes request to it as a user message.
+Tools are described in the prompt and the model emits `<tool_call>` tags
+in its text, which ends agy's turn; the tool result goes in as the next
+user message (only the new messages, while the history still matches).
+When agy reaches for one of its own tools, the stream translates the call
+for Hermes and terminates the worker, as it does when the model, effort
+or workspace rules change, or the history stops matching: the next
+request starts a new agy and sends the whole transcript again. One
+conversation holds the worker at a time; a request arriving meanwhile
+runs as a one-shot agy with the full transcript.
+
+This plugin keeps agy and its sessions alive instead:
+
+- **The process lives as long as Hermes does.** agy is restarted only to
+  learn a tool name it was not started with, and only when no turn is in
+  flight; a failed turn closes its session, not the process.
+- **A tool call does not end agy's turn.** The call is held open across
+  Hermes' round trip, so the model resumes inside the same turn rather
+  than reading its own transcript back as a new prompt.
+- **Every conversation keeps its own session,** side by side in the one
+  process, so a second conversation neither waits for the first nor
+  pays for a cold start and a full re-send.
+
 ```
 Hermes AIAgent ──create(messages, tools)──▶ HermesAgyClient (client.py)
                                               │  Engine: conversations ↔ agy sessions
